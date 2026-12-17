@@ -1,5 +1,6 @@
-# Phase 0: the three technical tests that decide the stack before the app is built.
-name: Phase 0
+# Tests on all three systems, the CLAP export checked against Python, and
+# test builds of the app (plus the model files it needs) as artifacts.
+name: CI
 
 on:
   push:
@@ -121,6 +122,76 @@ jobs:
             build/clap_text.onnx
             build/tokenizer.json
           retention-days: 7
+      # The same three files under the name people download to try the app:
+      # unzip it and pick the folder in Settings.
+      - name: Model folder
+        run: |
+          mkdir -p build/Soundcrate-models
+          cp build/clap_audio.onnx build/clap_text.onnx build/tokenizer.json build/Soundcrate-models/
+          cp models/MODEL.md build/Soundcrate-models/README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Soundcrate-models
+          path: build/Soundcrate-models
+          retention-days: 30
+
+  # The whole app on Linux with the real model: it adds the test sounds,
+  # analyses them, embeds them and classifies, with no one clicking.
+  app:
+    needs: clap
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: clap-onnx
+          path: data/models
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Linux packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev \
+            libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libasound2-dev \
+            mesa-vulkan-drivers xvfb sqlite3
+      - name: Test sounds
+        run: |
+          pip install --quiet numpy==2.5.5
+          python models/make_test_sounds.py testdata
+      - name: Build
+        run: cargo build --release --locked -p soundcrate-desktop
+      - name: Run the app until the library is ready
+        env:
+          SOUNDCRATE_DATA: ${{ github.workspace }}/data
+        run: |
+          xvfb-run -a target/release/soundcrate-desktop testdata > app.log 2>&1 &
+          pid=$!
+          db=data/library.db
+          for _ in $(seq 1 90); do
+            sleep 2
+            kill -0 "$pid" 2>/dev/null || { cat app.log; echo "::error::The app closed on its own"; exit 1; }
+            [ -f "$db" ] || continue
+            files=$(sqlite3 "$db" "SELECT COUNT(*) FROM files" 2>/dev/null || echo 0)
+            analysed=$(sqlite3 "$db" "SELECT COUNT(*) FROM analysis" 2>/dev/null || echo 0)
+            embedded=$(sqlite3 "$db" "SELECT COUNT(*) FROM embeddings" 2>/dev/null || echo 0)
+            if [ "$files" -gt 0 ] && [ "$analysed" = "$files" ] && [ "$embedded" = "$files" ]; then
+              break
+            fi
+          done
+          sleep 5
+          kill "$pid" || true
+          cat app.log
+          echo "files=$files analysed=$analysed embedded=$embedded"
+          sqlite3 -header -column "$db" \
+            "SELECT name, kind, instrument, instrument_src AS from_, bpm, key_tonic, key_minor FROM files ORDER BY name"
+          echo "::notice title=App on Linux::$files files, $analysed analysed, $embedded with AI vectors"
+          [ "$files" -gt 0 ] && [ "$analysed" = "$files" ] && [ "$embedded" = "$files" ] \
+            || { echo "::error::The library didn't finish"; exit 1; }
 
   # Test 2, timings: the same model on a Mac and on Windows.
   clap-speed:
@@ -156,7 +227,7 @@ jobs:
           cat build/embed.log
           echo "::notice title=Rust on ${{ runner.os }} ${{ runner.arch }}::$(grep '^summary:' build/embed.log)"
 
-  # Test 1: the window that lists samples, plays them and drags them out.
+  # Test builds of the app for each system.
   desktop:
     strategy:
       fail-fast: false
@@ -200,6 +271,8 @@ jobs:
 
       # Opens the window with the test sounds and fails if it closes on its own.
       - name: Smoke test
+        env:
+          SOUNDCRATE_DATA: ${{ runner.temp }}/soundcrate-data
         run: |
           if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; else run=""; fi
           $run "$BIN" testdata > smoke.log 2>&1 &
@@ -223,7 +296,9 @@ jobs:
         run: |
           mkdir -p build
           cp target/release/soundcrate-desktop.exe build/Soundcrate.exe
-          cd build && 7z a -tzip Soundcrate-windows.zip Soundcrate.exe
+          # ONNX Runtime is linked in, but any DLL that ort copied goes along.
+          cp target/release/*.dll build/ 2>/dev/null || true
+          cd build && 7z a -tzip Soundcrate-windows.zip Soundcrate.exe ./*.dll
       - uses: actions/upload-artifact@v4
         if: runner.os != 'Linux'
         with:
