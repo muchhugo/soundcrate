@@ -43,7 +43,8 @@ are in [docs/phase0.md](docs/phase0.md).
 ## Trying it
 
 1. On GitHub, open **Actions**, the latest green **CI** run, and download
-   `Soundcrate-macOS` or `Soundcrate-Windows`, plus `Soundcrate-models`.
+   `Soundcrate-macOS` (Apple silicon, M1 or newer) or `Soundcrate-Windows`,
+   plus `Soundcrate-models`.
 2. Unzip the app. On a Mac, the build is not notarized yet, so run this once
    in Terminal before opening it:
    `xattr -dr com.apple.quarantine Soundcrate.app`

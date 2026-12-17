@@ -35,7 +35,8 @@ judgment. **Project decisions** are choices made for Soundcrate.
   library (`library.db` in the data folder, or `SOUNDCRATE_DATA`) and the
   prepared copies it makes for dragging, in the system temp folder. No server,
   no account, no network calls from the app.
-- **Systems:** macOS (Apple silicon and Intel), Windows x64, Linux x64 (Linux
+- **Systems:** macOS on Apple silicon (ONNX Runtime has no prebuilt library
+  for Intel Macs), Windows x64, Linux x64 (Linux
   has no drag out; it copies the path instead).
 
 ### Commands and evidence

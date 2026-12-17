@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
-# Builds a universal Soundcrate.app for testing, signed ad hoc only.
+# Builds Soundcrate.app for Apple silicon, signed ad hoc only.
+# ONNX Runtime has no prebuilt library for Intel Macs, so there is no Intel build yet.
 # Usage: scripts/mac-app.sh OUT_DIR
 set -euo pipefail
 out="${1:-build}"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-for target in aarch64-apple-darwin x86_64-apple-darwin; do
-  rustup target add "$target" >/dev/null
-  cargo build --release --locked -p soundcrate-desktop --target "$target"
-done
+target=aarch64-apple-darwin
+rustup target add "$target" >/dev/null
+cargo build --release --locked -p soundcrate-desktop --target "$target"
 app="$out/Soundcrate.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
-lipo -create -output "$app/Contents/MacOS/soundcrate-desktop" \
-  target/aarch64-apple-darwin/release/soundcrate-desktop \
-  target/x86_64-apple-darwin/release/soundcrate-desktop
+cp "target/$target/release/soundcrate-desktop" "$app/Contents/MacOS/soundcrate-desktop"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

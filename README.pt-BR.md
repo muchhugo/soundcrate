@@ -42,7 +42,8 @@ em [docs/testing.md](docs/testing.md) (em inglês).
 ## Como testar
 
 1. No GitHub, abra **Actions**, a última execução verde do **CI**, e baixe
-   `Soundcrate-macOS` ou `Soundcrate-Windows`, e também `Soundcrate-models`.
+   `Soundcrate-macOS` (Mac com chip M1 ou mais novo) ou `Soundcrate-Windows`,
+   e também `Soundcrate-models`.
 2. Descompacte o app. No Mac ele ainda não é notarizado, então rode isso uma
    vez no Terminal antes de abrir:
    `xattr -dr com.apple.quarantine Soundcrate.app`
