@@ -56,6 +56,31 @@ def main() -> None:
         j = int(sim[i].argmax())
         lines.append(f"| {n} | {names[j]} | {sim[i, j]:.3f} |")
 
+    # Zero-shot labels from text, the way the app will tag sounds: the closest
+    # description wins. Only a sanity check that the vectors mean something.
+    if args.model != "random":
+        from transformers import AutoTokenizer
+        import torch
+
+        labels = {
+            "kick": "a kick drum one shot",
+            "snare": "a snare drum one shot",
+            "hat": "a hi-hat cymbal one shot",
+            "bass": "a bass line loop",
+            "chords": "a loop of synth chords",
+            "drums": "a drum loop",
+        }
+        tok = AutoTokenizer.from_pretrained(args.model)
+        with torch.inference_mode():
+            t = model.get_text_features(**tok(list(labels.values()), padding=True, return_tensors="pt"))
+        t = (t.pooler_output if hasattr(t, "pooler_output") else t).numpy()
+        t /= np.linalg.norm(t, axis=1, keepdims=True)
+        guess = [list(labels)[i] for i in (rust @ t.T).argmax(axis=1)]
+        right = sum(n.startswith(g) for n, g in zip(names, guess))
+        lines += ["", "| sound | text label | ", "|---|---|"]
+        lines += [f"| {n} | {g} |" for n, g in zip(names, guess)]
+        notice(f"Zero-shot labels from text: {right} of {len(names)} right ({', '.join(f'{n}={g}' for n, g in zip(names, guess))})")
+
     embed_ms = np.array([r["embed_ms"] for r in rows])
     decode_ms = np.array([r["decode_ms"] for r in rows])
     summary = (
