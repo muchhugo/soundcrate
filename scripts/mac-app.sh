@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Builds a universal Soundcrate.app for the phase 0 test, signed ad hoc only.
+# Builds a universal Soundcrate.app for testing, signed ad hoc only.
 # Usage: scripts/mac-app.sh OUT_DIR
 set -euo pipefail
 out="${1:-build}"
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
   rustup target add "$target" >/dev/null
   cargo build --release --locked -p soundcrate-desktop --target "$target"
@@ -23,10 +24,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>io.github.muchhugo.Soundcrate</string>
   <key>CFBundleExecutable</key><string>soundcrate-desktop</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.0.1</string>
+  <key>CFBundleShortVersionString</key><string>${version}</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
 </dict>
 </plist>
 PLIST

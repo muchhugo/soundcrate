@@ -5683,7 +5683,7 @@ dependencies = [
 
 [[package]]
 name = "soundcrate-desktop"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -5700,7 +5700,7 @@ dependencies = [
 
 [[package]]
 name = "soundcrate_core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "hound",
