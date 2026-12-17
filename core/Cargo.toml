@@ -29,9 +29,12 @@ ort-dynamic = ["clap", "ort/load-dynamic"]
 anyhow = "1.0"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std"], optional = true }
 rubato = "0.16"
+rustfft = "6.4"
+hound = "3.5"
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm", "aiff", "flac", "mp3", "vorbis", "ogg", "isomp4", "aac", "alac"] }
 
 [dev-dependencies]
-hound = "3.5"
+tempfile = "3"
