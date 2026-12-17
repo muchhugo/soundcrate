@@ -1,0 +1,1386 @@
+//! The library: every sample Soundcrate knows about, kept in one SQLite file.
+//!
+//! Each descriptive field (instrument, loop or one shot, BPM, key, genre)
+//! remembers where its value came from. A value only replaces another from the
+//! same or a weaker source, so a user's correction is never undone by a rescan
+//! and a clear file name beats a guess from the audio.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::analysis::Analysis;
+use crate::tags::{self, Kind, NameTags};
+
+/// Bump when the analysis changes, so old results are redone in the background.
+pub const ANALYSIS_VERSION: i64 = 1;
+
+/// Where a value came from, weakest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Source {
+    /// Measured from the audio (BPM, key, loop or one shot).
+    Dsp,
+    /// Guessed by the classifier from similar sounds.
+    Ai,
+    /// Read from the file or folder name.
+    Name,
+    /// Set by the user.
+    User,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Source::Dsp => "dsp",
+            Source::Ai => "ai",
+            Source::Name => "name",
+            Source::User => "user",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "dsp" => Source::Dsp,
+            "ai" => Source::Ai,
+            "name" => Source::Name,
+            "user" => Source::User,
+            _ => return None,
+        })
+    }
+
+    fn rank(s: Option<&str>) -> i64 {
+        s.and_then(Source::parse).map_or(-1, |s| s as i64)
+    }
+}
+
+/// A folder the user added.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Root {
+    pub id: i64,
+    pub path: PathBuf,
+    pub name: String,
+    /// False when the folder can't be found (an unplugged drive, say). Its
+    /// samples stay in the library, hidden, until it comes back.
+    pub online: bool,
+    pub files: i64,
+}
+
+/// One sample as the list shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub id: i64,
+    pub root_id: i64,
+    pub path: PathBuf,
+    pub name: String,
+    /// Folders between the root and the file.
+    pub folder: String,
+    pub pack: String,
+    pub ext: String,
+    pub instrument: Option<String>,
+    pub instrument_src: Option<Source>,
+    pub instrument_conf: Option<f32>,
+    pub kind: Option<Kind>,
+    pub bpm: Option<f32>,
+    pub key: Option<(u8, bool)>,
+    pub genre: Option<String>,
+    pub genre_src: Option<Source>,
+    pub root_note: Option<u8>,
+    pub duration: Option<f32>,
+    pub loudness: Option<f32>,
+    pub brightness: Option<f32>,
+    pub favorite: bool,
+    pub analyzed: bool,
+    pub size: i64,
+    pub fingerprint: String,
+}
+
+/// How the list is sorted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    #[default]
+    Folder,
+    Name,
+    Bpm,
+    Key,
+    Duration,
+    Recent,
+}
+
+/// What the list shows. Empty fields mean "any".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Query {
+    pub text: String,
+    pub root: Option<i64>,
+    pub instrument: Option<String>,
+    pub kind: Option<Kind>,
+    pub genre: Option<String>,
+    pub pack: Option<String>,
+    pub bpm_min: Option<f32>,
+    pub bpm_max: Option<f32>,
+    /// Matches this key and, when `compatible_keys` is set, its relative key
+    /// too (A minor and C major share their notes).
+    pub key: Option<(u8, bool)>,
+    pub compatible_keys: bool,
+    pub favorites: bool,
+    pub collection: Option<i64>,
+    pub sort: Sort,
+    pub limit: Option<usize>,
+}
+
+/// A named list of samples the user made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Collection {
+    pub id: i64,
+    pub name: String,
+    pub files: i64,
+}
+
+/// How far the background work has got.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Stats {
+    pub files: i64,
+    pub analyzed: i64,
+    pub embedded: i64,
+}
+
+pub struct Library {
+    conn: Connection,
+}
+
+const SCHEMA: &str = r#"
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS roots (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    online INTEGER NOT NULL DEFAULT 1,
+    added_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY,
+    root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    pack TEXT NOT NULL,
+    ext TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    missing INTEGER NOT NULL DEFAULT 0,
+    added_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    instrument TEXT, instrument_src TEXT, instrument_conf REAL,
+    kind TEXT, kind_src TEXT,
+    bpm REAL, bpm_src TEXT,
+    key_tonic INTEGER, key_minor INTEGER, key_src TEXT,
+    genre TEXT, genre_src TEXT, genre_conf REAL,
+    UNIQUE (root_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS files_fingerprint ON files (fingerprint);
+CREATE TABLE IF NOT EXISTS analysis (
+    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    duration REAL,
+    root_note INTEGER,
+    loudness REAL,
+    brightness REAL,
+    peaks BLOB
+);
+CREATE TABLE IF NOT EXISTS embeddings (
+    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    vector BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS favorites (
+    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS collections (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS collection_items (
+    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    PRIMARY KEY (collection_id, file_id)
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5 (
+    name, folder, tags,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+"#;
+
+const ROW_SELECT: &str = r#"
+SELECT f.id, f.root_id, r.path, f.rel_path, f.name, f.folder, f.pack, f.ext,
+       f.instrument, f.instrument_src, f.instrument_conf, f.kind, f.bpm,
+       f.key_tonic, f.key_minor, f.genre, f.genre_src,
+       a.root_note, a.duration, a.loudness, a.brightness,
+       (fav.file_id IS NOT NULL), (a.file_id IS NOT NULL), f.size, f.fingerprint
+FROM files f
+JOIN roots r ON r.id = f.root_id
+LEFT JOIN analysis a ON a.file_id = f.id
+LEFT JOIN favorites fav ON fav.file_id = f.id
+"#;
+
+fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    let root: String = r.get(2)?;
+    let rel: String = r.get(3)?;
+    let src = |s: Option<String>| s.as_deref().and_then(Source::parse);
+    let tonic: Option<i64> = r.get(13)?;
+    let minor: Option<bool> = r.get(14)?;
+    Ok(Row {
+        id: r.get(0)?,
+        root_id: r.get(1)?,
+        path: Path::new(&root).join(rel),
+        name: r.get(4)?,
+        folder: r.get(5)?,
+        pack: r.get(6)?,
+        ext: r.get(7)?,
+        instrument: r.get(8)?,
+        instrument_src: src(r.get(9)?),
+        instrument_conf: r.get::<_, Option<f64>>(10)?.map(|v| v as f32),
+        kind: r
+            .get::<_, Option<String>>(11)?
+            .as_deref()
+            .and_then(Kind::parse),
+        bpm: r.get::<_, Option<f64>>(12)?.map(|v| v as f32),
+        key: tonic.map(|t| (t as u8, minor.unwrap_or(false))),
+        genre: r.get(15)?,
+        genre_src: src(r.get(16)?),
+        root_note: r.get::<_, Option<i64>>(17)?.map(|v| v as u8),
+        duration: r.get::<_, Option<f64>>(18)?.map(|v| v as f32),
+        loudness: r.get::<_, Option<f64>>(19)?.map(|v| v as f32),
+        brightness: r.get::<_, Option<f64>>(20)?.map(|v| v as f32),
+        favorite: r.get(21)?,
+        analyzed: r.get(22)?,
+        size: r.get(23)?,
+        fingerprint: r.get(24)?,
+    })
+}
+
+/// What a scan found that wasn't there before.
+#[derive(Debug, Clone)]
+pub struct NewFile {
+    pub rel_path: String,
+    pub size: i64,
+    pub mtime: i64,
+    pub fingerprint: String,
+}
+
+impl Library {
+    /// Opens (or creates) the library at `path`. Several connections may be
+    /// open at once, one per background worker.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).ok();
+        }
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Self::setup(conn)
+    }
+
+    /// A library that lives only in memory, for tests.
+    pub fn in_memory() -> Result<Self> {
+        Self::setup(Connection::open_in_memory()?)
+    }
+
+    fn setup(conn: Connection) -> Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    // ---- folders ----------------------------------------------------------
+
+    pub fn add_root(&self, path: &Path) -> Result<i64> {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let p = path.to_string_lossy();
+        self.conn.execute(
+            "INSERT INTO roots (path, name) VALUES (?1, ?2) ON CONFLICT(path) DO NOTHING",
+            params![p, name],
+        )?;
+        Ok(self
+            .conn
+            .query_row("SELECT id FROM roots WHERE path = ?1", [p], |r| r.get(0))?)
+    }
+
+    /// Forgets a folder and everything Soundcrate knew about its samples.
+    /// Nothing on disk is touched.
+    pub fn remove_root(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM search WHERE rowid IN (SELECT id FROM files WHERE root_id = ?1)",
+            [id],
+        )?;
+        self.conn.execute("DELETE FROM roots WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn roots(&self) -> Result<Vec<Root>> {
+        let mut st = self.conn.prepare(
+            "SELECT r.id, r.path, r.name, r.online,
+                    (SELECT count(*) FROM files f WHERE f.root_id = r.id AND f.missing = 0)
+             FROM roots r ORDER BY r.name COLLATE NOCASE",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(Root {
+                id: r.get(0)?,
+                path: PathBuf::from(r.get::<_, String>(1)?),
+                name: r.get(2)?,
+                online: r.get(3)?,
+                files: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_root_online(&self, id: i64, online: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE roots SET online = ?2 WHERE id = ?1",
+            params![id, online],
+        )?;
+        Ok(())
+    }
+
+    // ---- scanning ---------------------------------------------------------
+
+    /// The size and modified time of every file Soundcrate has seen under a
+    /// folder, keyed by path inside it, so a scan only reads what changed.
+    pub fn known_files(
+        &self,
+        root: i64,
+    ) -> Result<std::collections::HashMap<String, (i64, i64, i64)>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT rel_path, id, size, mtime FROM files WHERE root_id = ?1")?;
+        let rows = st.query_map([root], |r| {
+            Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Applies one scan of a folder in a single transaction: new files are
+    /// added (or recognised as moved, by fingerprint), changed files lose their
+    /// old analysis, and files that vanished are hidden. Returns
+    /// (added, moved, changed, gone).
+    pub fn apply_scan(
+        &mut self,
+        root: i64,
+        root_name: &str,
+        new: &[NewFile],
+        changed: &[(i64, NewFile)],
+        seen: &[i64],
+    ) -> Result<(usize, usize, usize, usize)> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS seen (id INTEGER PRIMARY KEY)",
+            [],
+        )?;
+        tx.execute("DELETE FROM temp.seen", [])?;
+        {
+            let mut ins = tx.prepare("INSERT OR IGNORE INTO temp.seen (id) VALUES (?1)")?;
+            for id in seen {
+                ins.execute([id])?;
+            }
+        }
+        // Files that were here and aren't now: hidden, so a move elsewhere can
+        // pick them up with their tags, favorites and analysis.
+        let gone = tx.execute(
+            "UPDATE files SET missing = 1
+             WHERE root_id = ?1 AND missing = 0 AND id NOT IN (SELECT id FROM temp.seen)",
+            [root],
+        )?;
+        tx.execute(
+            "UPDATE files SET missing = 0 WHERE root_id = ?1 AND id IN (SELECT id FROM temp.seen)",
+            [root],
+        )?;
+
+        let mut moved = 0;
+        let mut added = 0;
+        for f in new {
+            let (name, folder, ext) = split_rel(&f.rel_path);
+            let tags = tags::from_path(Path::new(&f.rel_path), root_name);
+            let pack = tags.pack.clone().unwrap_or_else(|| root_name.to_string());
+            let old: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM files WHERE missing = 1 AND fingerprint = ?1 AND size = ?2 LIMIT 1",
+                    params![f.fingerprint, f.size],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let id = if let Some(id) = old {
+                tx.execute(
+                    "UPDATE files SET root_id = ?2, rel_path = ?3, name = ?4, folder = ?5, pack = ?6,
+                         ext = ?7, mtime = ?8, missing = 0 WHERE id = ?1",
+                    params![id, root, f.rel_path, name, folder, pack, ext, f.mtime],
+                )?;
+                // The old name's tags no longer apply; the new name's will.
+                clear_source(&tx, id, Source::Name)?;
+                moved += 1;
+                id
+            } else {
+                tx.execute(
+                    "INSERT INTO files (root_id, rel_path, name, folder, pack, ext, size, mtime, fingerprint)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(root_id, rel_path) DO UPDATE SET missing = 0",
+                    params![root, f.rel_path, name, folder, pack, ext, f.size, f.mtime, f.fingerprint],
+                )?;
+                added += 1;
+                tx.query_row(
+                    "SELECT id FROM files WHERE root_id = ?1 AND rel_path = ?2",
+                    params![root, f.rel_path],
+                    |r| r.get(0),
+                )?
+            };
+            apply_name_tags(&tx, id, &tags)?;
+            index_search(&tx, id)?;
+        }
+        for (id, f) in changed {
+            tx.execute(
+                "UPDATE files SET size = ?2, mtime = ?3, fingerprint = ?4, missing = 0 WHERE id = ?1",
+                params![id, f.size, f.mtime, f.fingerprint],
+            )?;
+            // The audio changed: measure and listen to it again.
+            tx.execute("DELETE FROM analysis WHERE file_id = ?1", [id])?;
+            tx.execute("DELETE FROM embeddings WHERE file_id = ?1", [id])?;
+            clear_source(&tx, *id, Source::Dsp)?;
+            clear_source(&tx, *id, Source::Ai)?;
+            index_search(&tx, *id)?;
+        }
+        tx.commit()?;
+        Ok((added, moved, changed.len(), gone))
+    }
+
+    /// Deletes samples that have been hidden since their files vanished, in
+    /// folders that are online. Their tags and favorites go with them.
+    pub fn purge_missing(&self) -> Result<usize> {
+        self.conn.execute(
+            "DELETE FROM search WHERE rowid IN (SELECT f.id FROM files f JOIN roots r ON r.id = f.root_id
+             WHERE f.missing = 1 AND r.online = 1)",
+            [],
+        )?;
+        Ok(self.conn.execute(
+            "DELETE FROM files WHERE missing = 1 AND root_id IN (SELECT id FROM roots WHERE online = 1)",
+            [],
+        )?)
+    }
+
+    // ---- reading ----------------------------------------------------------
+
+    pub fn query(&self, q: &Query) -> Result<Vec<Row>> {
+        let mut sql = String::from(ROW_SELECT);
+        let mut wh: Vec<String> = vec!["f.missing = 0".into(), "r.online = 1".into()];
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let arg = |v: rusqlite::types::Value, args: &mut Vec<rusqlite::types::Value>| {
+            args.push(v);
+            format!("?{}", args.len())
+        };
+        let fts = fts_query(&q.text);
+        if let Some(m) = &fts {
+            let p = arg(m.clone().into(), &mut args);
+            wh.push(format!(
+                "f.id IN (SELECT rowid FROM search WHERE search MATCH {p})"
+            ));
+        }
+        if let Some(r) = q.root {
+            let p = arg(r.into(), &mut args);
+            wh.push(format!("f.root_id = {p}"));
+        }
+        if let Some(i) = &q.instrument {
+            // "hat" also finds open and closed hats.
+            let p = arg(i.clone().into(), &mut args);
+            let p2 = arg(format!("{i}_%").into(), &mut args);
+            wh.push(format!("(f.instrument = {p} OR f.instrument LIKE {p2})"));
+        }
+        if let Some(k) = q.kind {
+            let p = arg(k.as_str().to_string().into(), &mut args);
+            wh.push(format!("f.kind = {p}"));
+        }
+        if let Some(g) = &q.genre {
+            let p = arg(g.clone().into(), &mut args);
+            wh.push(format!("f.genre = {p}"));
+        }
+        if let Some(pk) = &q.pack {
+            let p = arg(pk.clone().into(), &mut args);
+            wh.push(format!("f.pack = {p}"));
+        }
+        if let Some(b) = q.bpm_min {
+            let p = arg(f64::from(b).into(), &mut args);
+            wh.push(format!("f.bpm >= {p}"));
+        }
+        if let Some(b) = q.bpm_max {
+            let p = arg(f64::from(b).into(), &mut args);
+            wh.push(format!("f.bpm <= {p}"));
+        }
+        if let Some((tonic, minor)) = q.key {
+            let p1 = arg(i64::from(tonic).into(), &mut args);
+            let p2 = arg(minor.into(), &mut args);
+            let mut cond = format!("(f.key_tonic = {p1} AND f.key_minor = {p2})");
+            if q.compatible_keys {
+                let (rt, rm) = relative_key(tonic, minor);
+                let p3 = arg(i64::from(rt).into(), &mut args);
+                let p4 = arg(rm.into(), &mut args);
+                cond = format!("({cond} OR (f.key_tonic = {p3} AND f.key_minor = {p4}))");
+            }
+            wh.push(cond);
+        }
+        if q.favorites {
+            wh.push("fav.file_id IS NOT NULL".into());
+        }
+        if let Some(c) = q.collection {
+            let p = arg(c.into(), &mut args);
+            wh.push(format!(
+                "f.id IN (SELECT file_id FROM collection_items WHERE collection_id = {p})"
+            ));
+        }
+        sql.push_str(" WHERE ");
+        sql.push_str(&wh.join(" AND "));
+        sql.push_str(match q.sort {
+            Sort::Folder => {
+                " ORDER BY f.pack COLLATE NOCASE, f.folder COLLATE NOCASE, f.name COLLATE NOCASE"
+            }
+            Sort::Name => " ORDER BY f.name COLLATE NOCASE",
+            Sort::Bpm => " ORDER BY f.bpm IS NULL, f.bpm, f.name COLLATE NOCASE",
+            Sort::Key => {
+                " ORDER BY f.key_tonic IS NULL, f.key_tonic, f.key_minor, f.name COLLATE NOCASE"
+            }
+            Sort::Duration => " ORDER BY a.duration IS NULL, a.duration, f.name COLLATE NOCASE",
+            Sort::Recent => " ORDER BY f.added_at DESC, f.id DESC",
+        });
+        if let Some(l) = q.limit {
+            sql.push_str(&format!(" LIMIT {l}"));
+        }
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), row_from)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn row(&self, id: i64) -> Result<Option<Row>> {
+        let sql = format!("{ROW_SELECT} WHERE f.id = ?1");
+        Ok(self.conn.query_row(&sql, [id], row_from).optional()?)
+    }
+
+    pub fn rows(&self, ids: &[i64]) -> Result<Vec<Row>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(r) = self.row(*id)? {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Values that appear in a column, with how many visible samples have
+    /// each, most common first. `column` is one of instrument, genre, pack.
+    pub fn facet(&self, column: &str) -> Result<Vec<(String, i64)>> {
+        let col = match column {
+            "instrument" => "f.instrument",
+            "genre" => "f.genre",
+            "pack" => "f.pack",
+            _ => anyhow::bail!("unknown facet {column}"),
+        };
+        let sql = format!(
+            "SELECT {col}, count(*) FROM files f JOIN roots r ON r.id = f.root_id
+             WHERE f.missing = 0 AND r.online = 1 AND {col} IS NOT NULL
+             GROUP BY {col} ORDER BY count(*) DESC, {col}"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        Ok(self.conn.query_row(
+            "SELECT count(*),
+                    (SELECT count(*) FROM analysis a JOIN files f ON f.id = a.file_id WHERE f.missing = 0),
+                    (SELECT count(*) FROM embeddings e JOIN files f ON f.id = e.file_id WHERE f.missing = 0)
+             FROM files f JOIN roots r ON r.id = f.root_id WHERE f.missing = 0 AND r.online = 1",
+            [],
+            |r| Ok(Stats { files: r.get(0)?, analyzed: r.get(1)?, embedded: r.get(2)? }),
+        )?)
+    }
+
+    // ---- analysis ---------------------------------------------------------
+
+    /// Samples that still need measuring, oldest first.
+    pub fn pending_analysis(&self, limit: usize) -> Result<Vec<(i64, PathBuf)>> {
+        self.pending(
+            "SELECT f.id, r.path, f.rel_path FROM files f JOIN roots r ON r.id = f.root_id
+             LEFT JOIN analysis a ON a.file_id = f.id
+             WHERE f.missing = 0 AND r.online = 1 AND (a.file_id IS NULL OR a.version < ?1)
+             ORDER BY f.id LIMIT ?2",
+            params![ANALYSIS_VERSION, limit as i64],
+        )
+    }
+
+    fn pending(&self, sql: &str, p: impl rusqlite::Params) -> Result<Vec<(i64, PathBuf)>> {
+        let mut st = self.conn.prepare(sql)?;
+        let rows = st.query_map(p, |r| {
+            let root: String = r.get(1)?;
+            let rel: String = r.get(2)?;
+            Ok((r.get(0)?, Path::new(&root).join(rel)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Stores what the analysis measured and fills in loop or one shot, BPM
+    /// and key where the name didn't say.
+    pub fn save_analysis(&self, id: i64, a: &Analysis, peaks: &[(f32, f32)]) -> Result<()> {
+        let blob = peaks_to_blob(peaks);
+        self.conn.execute(
+            "INSERT INTO analysis (file_id, version, data, duration, root_note, loudness, brightness, peaks)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(file_id) DO UPDATE SET version = ?2, data = ?3, duration = ?4,
+                 root_note = ?5, loudness = ?6, brightness = ?7, peaks = ?8",
+            params![
+                id,
+                ANALYSIS_VERSION,
+                serde_json::to_string(a)?,
+                a.duration_secs,
+                a.root_note,
+                a.loudness_lufs,
+                a.brightness_hz,
+                blob
+            ],
+        )?;
+        let kind = if a.is_loop { Kind::Loop } else { Kind::OneShot };
+        set_kind(&self.conn, id, Some(kind), Source::Dsp)?;
+        if a.is_loop
+            && let Some(b) = a.bpm
+        {
+            set_bpm(&self.conn, id, Some(b), Source::Dsp)?;
+        }
+        if let Some(k) = &a.key {
+            // Keys measured on drums are noise; only keep confident ones.
+            if k.confidence >= 0.5 {
+                set_key(&self.conn, id, Some((k.tonic, k.minor)), Source::Dsp)?;
+            }
+        }
+        index_search(&self.conn, id)?;
+        Ok(())
+    }
+
+    /// Marks a file as measured even though it couldn't be read, so the queue
+    /// doesn't try it forever.
+    pub fn save_unreadable(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO analysis (file_id, version, data) VALUES (?1, ?2, 'null')
+             ON CONFLICT(file_id) DO UPDATE SET version = ?2, data = 'null'",
+            params![id, ANALYSIS_VERSION],
+        )?;
+        Ok(())
+    }
+
+    pub fn analysis(&self, id: i64) -> Result<Option<Analysis>> {
+        let data: Option<String> = self
+            .conn
+            .query_row("SELECT data FROM analysis WHERE file_id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+    }
+
+    pub fn waveform(&self, id: i64) -> Result<Option<Vec<(f32, f32)>>> {
+        let blob: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row("SELECT peaks FROM analysis WHERE file_id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(blob.flatten().map(|b| blob_to_peaks(&b)))
+    }
+
+    // ---- embeddings -------------------------------------------------------
+
+    pub fn pending_embeddings(&self, model: &str, limit: usize) -> Result<Vec<(i64, PathBuf)>> {
+        self.pending(
+            "SELECT f.id, r.path, f.rel_path FROM files f JOIN roots r ON r.id = f.root_id
+             LEFT JOIN embeddings e ON e.file_id = f.id
+             WHERE f.missing = 0 AND r.online = 1 AND (e.file_id IS NULL OR e.model <> ?1)
+             ORDER BY f.id LIMIT ?2",
+            params![model, limit as i64],
+        )
+    }
+
+    pub fn save_embedding(&self, id: i64, model: &str, v: &[f32]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO embeddings (file_id, model, vector) VALUES (?1, ?2, ?3)
+             ON CONFLICT(file_id) DO UPDATE SET model = ?2, vector = ?3",
+            params![id, model, floats_to_blob(v)],
+        )?;
+        Ok(())
+    }
+
+    /// Every stored vector of `model` for visible samples: the ids and one
+    /// flat array, `dim` floats per id.
+    pub fn embeddings(&self, model: &str, dim: usize) -> Result<(Vec<i64>, Vec<f32>)> {
+        let mut st = self.conn.prepare(
+            "SELECT e.file_id, e.vector FROM embeddings e JOIN files f ON f.id = e.file_id
+             JOIN roots r ON r.id = f.root_id
+             WHERE e.model = ?1 AND f.missing = 0 AND r.online = 1 ORDER BY e.file_id",
+        )?;
+        let mut ids = Vec::new();
+        let mut flat = Vec::new();
+        let mut rows = st.query([model])?;
+        while let Some(r) = rows.next()? {
+            let blob: Vec<u8> = r.get(1)?;
+            let v = blob_to_floats(&blob);
+            if v.len() == dim {
+                ids.push(r.get(0)?);
+                flat.extend_from_slice(&v);
+            }
+        }
+        Ok((ids, flat))
+    }
+
+    // ---- labels -----------------------------------------------------------
+
+    /// Sets instrument or genre from a source with a confidence (for the
+    /// classifier), respecting stronger sources.
+    pub fn set_label(
+        &self,
+        id: i64,
+        field: &str,
+        value: Option<&str>,
+        src: Source,
+        conf: Option<f32>,
+    ) -> Result<()> {
+        let (col, src_col, conf_col) = match field {
+            "instrument" => ("instrument", "instrument_src", "instrument_conf"),
+            "genre" => ("genre", "genre_src", "genre_conf"),
+            _ => anyhow::bail!("unknown label {field}"),
+        };
+        let sql = format!(
+            "UPDATE files SET {col} = ?2, {src_col} = ?3, {conf_col} = ?4 WHERE id = ?1
+             AND (CASE {src_col} WHEN 'dsp' THEN 0 WHEN 'ai' THEN 1 WHEN 'name' THEN 2 WHEN 'user' THEN 3 ELSE -1 END) <= ?5"
+        );
+        let src_s = value.map(|_| src.as_str());
+        self.conn.execute(
+            &sql,
+            params![id, value, src_s, conf.map(f64::from), src as i64],
+        )?;
+        index_search(&self.conn, id)?;
+        Ok(())
+    }
+
+    /// A correction from the user. `None` clears it, so the next best
+    /// source shows again after the next rescan or classification.
+    pub fn set_user_instrument(&self, id: i64, value: Option<&str>) -> Result<()> {
+        if value.is_none() {
+            self.conn.execute(
+                "UPDATE files SET instrument = NULL, instrument_src = NULL, instrument_conf = NULL
+                 WHERE id = ?1 AND instrument_src = 'user'",
+                [id],
+            )?;
+            self.reapply_name_tags(id)?;
+            return Ok(());
+        }
+        self.set_label(id, "instrument", value, Source::User, None)
+    }
+
+    pub fn set_user_genre(&self, id: i64, value: Option<&str>) -> Result<()> {
+        if value.is_none() {
+            self.conn.execute(
+                "UPDATE files SET genre = NULL, genre_src = NULL, genre_conf = NULL
+                 WHERE id = ?1 AND genre_src = 'user'",
+                [id],
+            )?;
+            self.reapply_name_tags(id)?;
+            return Ok(());
+        }
+        self.set_label(id, "genre", value, Source::User, None)
+    }
+
+    pub fn set_user_kind(&self, id: i64, kind: Kind) -> Result<()> {
+        set_kind(&self.conn, id, Some(kind), Source::User)?;
+        index_search(&self.conn, id)
+    }
+
+    pub fn set_user_bpm(&self, id: i64, bpm: Option<f32>) -> Result<()> {
+        set_bpm(&self.conn, id, bpm, Source::User)
+    }
+
+    pub fn set_user_key(&self, id: i64, key: Option<(u8, bool)>) -> Result<()> {
+        set_key(&self.conn, id, key, Source::User)
+    }
+
+    fn reapply_name_tags(&self, id: i64) -> Result<()> {
+        let (rel, root): (String, String) = self.conn.query_row(
+            "SELECT f.rel_path, r.name FROM files f JOIN roots r ON r.id = f.root_id WHERE f.id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        apply_name_tags(&self.conn, id, &tags::from_path(Path::new(&rel), &root))?;
+        index_search(&self.conn, id)
+    }
+
+    /// Samples whose instrument (or genre) the user or the name settled:
+    /// what the classifier learns from. Returns (id, label).
+    pub fn trusted_labels(&self, field: &str) -> Result<Vec<(i64, String)>> {
+        let (col, src) = match field {
+            "instrument" => ("instrument", "instrument_src"),
+            "genre" => ("genre", "genre_src"),
+            _ => anyhow::bail!("unknown label {field}"),
+        };
+        let sql = format!(
+            "SELECT id, {col} FROM files WHERE missing = 0 AND {col} IS NOT NULL AND {src} IN ('name', 'user')"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- favorites and collections ----------------------------------------
+
+    pub fn set_favorite(&self, id: i64, on: bool) -> Result<()> {
+        if on {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO favorites (file_id) VALUES (?1)",
+                [id],
+            )?;
+        } else {
+            self.conn
+                .execute("DELETE FROM favorites WHERE file_id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
+    pub fn collections(&self) -> Result<Vec<Collection>> {
+        let mut st = self.conn.prepare(
+            "SELECT c.id, c.name, (SELECT count(*) FROM collection_items i WHERE i.collection_id = c.id)
+             FROM collections c ORDER BY c.name COLLATE NOCASE",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(Collection {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                files: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn create_collection(&self, name: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO collections (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+            [name],
+        )?;
+        Ok(self
+            .conn
+            .query_row("SELECT id FROM collections WHERE name = ?1", [name], |r| {
+                r.get(0)
+            })?)
+    }
+
+    pub fn rename_collection(&self, id: i64, name: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE collections SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_collection(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM collections WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn add_to_collection(&self, collection: i64, file: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO collection_items (collection_id, file_id) VALUES (?1, ?2)",
+            [collection, file],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_from_collection(&self, collection: i64, file: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM collection_items WHERE collection_id = ?1 AND file_id = ?2",
+            [collection, file],
+        )?;
+        Ok(())
+    }
+
+    // ---- duplicates -------------------------------------------------------
+
+    /// Groups of samples with identical bytes (same size and fingerprint),
+    /// largest groups first.
+    pub fn exact_duplicates(&self) -> Result<Vec<Vec<i64>>> {
+        let mut st = self.conn.prepare(
+            "SELECT group_concat(f.id) FROM files f JOIN roots r ON r.id = f.root_id
+             WHERE f.missing = 0 AND r.online = 1
+             GROUP BY f.size, f.fingerprint HAVING count(*) > 1 ORDER BY count(*) DESC",
+        )?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?.split(',').filter_map(|s| s.parse().ok()).collect());
+        }
+        Ok(out)
+    }
+
+    // ---- settings ---------------------------------------------------------
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+            [key, value],
+        )?;
+        Ok(())
+    }
+}
+
+/// The key that shares its notes: A minor and C major, for example.
+pub fn relative_key(tonic: u8, minor: bool) -> (u8, bool) {
+    if minor {
+        ((tonic + 3) % 12, false)
+    } else {
+        ((tonic + 9) % 12, true)
+    }
+}
+
+fn split_rel(rel: &str) -> (String, String, String) {
+    let p = Path::new(rel);
+    let name = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = p
+        .extension()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let folder = p
+        .parent()
+        .map(|f| f.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    (name, folder, ext)
+}
+
+fn clear_source(conn: &Connection, id: i64, src: Source) -> Result<()> {
+    let s = src.as_str();
+    conn.execute(
+        "UPDATE files SET
+            instrument = CASE WHEN instrument_src = ?2 THEN NULL ELSE instrument END,
+            instrument_conf = CASE WHEN instrument_src = ?2 THEN NULL ELSE instrument_conf END,
+            instrument_src = CASE WHEN instrument_src = ?2 THEN NULL ELSE instrument_src END,
+            kind = CASE WHEN kind_src = ?2 THEN NULL ELSE kind END,
+            kind_src = CASE WHEN kind_src = ?2 THEN NULL ELSE kind_src END,
+            bpm = CASE WHEN bpm_src = ?2 THEN NULL ELSE bpm END,
+            bpm_src = CASE WHEN bpm_src = ?2 THEN NULL ELSE bpm_src END,
+            key_tonic = CASE WHEN key_src = ?2 THEN NULL ELSE key_tonic END,
+            key_minor = CASE WHEN key_src = ?2 THEN NULL ELSE key_minor END,
+            key_src = CASE WHEN key_src = ?2 THEN NULL ELSE key_src END,
+            genre = CASE WHEN genre_src = ?2 THEN NULL ELSE genre END,
+            genre_conf = CASE WHEN genre_src = ?2 THEN NULL ELSE genre_conf END,
+            genre_src = CASE WHEN genre_src = ?2 THEN NULL ELSE genre_src END
+         WHERE id = ?1",
+        params![id, s],
+    )?;
+    Ok(())
+}
+
+fn current_src(conn: &Connection, id: i64, col: &str) -> Result<Option<String>> {
+    Ok(conn.query_row(
+        &format!("SELECT {col} FROM files WHERE id = ?1"),
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
+fn may_write(conn: &Connection, id: i64, col: &str, src: Source) -> Result<bool> {
+    Ok(Source::rank(current_src(conn, id, col)?.as_deref()) <= src as i64)
+}
+
+fn set_kind(conn: &Connection, id: i64, kind: Option<Kind>, src: Source) -> Result<()> {
+    if may_write(conn, id, "kind_src", src)? {
+        conn.execute(
+            "UPDATE files SET kind = ?2, kind_src = ?3 WHERE id = ?1",
+            params![id, kind.map(Kind::as_str), kind.map(|_| src.as_str())],
+        )?;
+    }
+    Ok(())
+}
+
+fn set_bpm(conn: &Connection, id: i64, bpm: Option<f32>, src: Source) -> Result<()> {
+    if may_write(conn, id, "bpm_src", src)? {
+        conn.execute(
+            "UPDATE files SET bpm = ?2, bpm_src = ?3 WHERE id = ?1",
+            params![id, bpm.map(f64::from), bpm.map(|_| src.as_str())],
+        )?;
+    }
+    Ok(())
+}
+
+fn set_key(conn: &Connection, id: i64, key: Option<(u8, bool)>, src: Source) -> Result<()> {
+    if may_write(conn, id, "key_src", src)? {
+        conn.execute(
+            "UPDATE files SET key_tonic = ?2, key_minor = ?3, key_src = ?4 WHERE id = ?1",
+            params![
+                id,
+                key.map(|k| k.0),
+                key.map(|k| k.1),
+                key.map(|_| src.as_str())
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn apply_name_tags(conn: &Connection, id: i64, t: &NameTags) -> Result<()> {
+    let src = Source::Name;
+    if let Some(i) = t.instrument
+        && may_write(conn, id, "instrument_src", src)?
+    {
+        conn.execute(
+            "UPDATE files SET instrument = ?2, instrument_src = 'name', instrument_conf = NULL WHERE id = ?1",
+            params![id, i],
+        )?;
+    }
+    if let Some(g) = t.genre
+        && may_write(conn, id, "genre_src", src)?
+    {
+        conn.execute(
+            "UPDATE files SET genre = ?2, genre_src = 'name', genre_conf = NULL WHERE id = ?1",
+            params![id, g],
+        )?;
+    }
+    if t.kind.is_some() {
+        set_kind(conn, id, t.kind, src)?;
+    }
+    if t.bpm.is_some() {
+        set_bpm(conn, id, t.bpm, src)?;
+    }
+    if let Some(k) = t.key {
+        set_key(conn, id, Some((k.tonic, k.minor)), src)?;
+    }
+    Ok(())
+}
+
+/// Words that find a sample by what it is, in English, Portuguese and Spanish,
+/// so "caixa" finds a file called "snare 01".
+fn search_words(instrument: Option<&str>, genre: Option<&str>, kind: Option<&str>) -> String {
+    let mut out = String::new();
+    for (table, value) in [(tags::INSTRUMENTS, instrument), (tags::GENRES, genre)] {
+        if let Some(v) = value {
+            out.push_str(&v.replace('_', " "));
+            out.push(' ');
+            if let Some((_, syn)) = table.iter().find(|(id, _)| *id == v) {
+                out.push_str(&syn.join(" "));
+                out.push(' ');
+            }
+        }
+    }
+    match kind {
+        Some("loop") => out.push_str("loop loops"),
+        Some("oneshot") => out.push_str("oneshot one shot hit"),
+        _ => {}
+    }
+    out
+}
+
+fn index_search(conn: &Connection, id: i64) -> Result<()> {
+    let (name, folder, inst, genre, kind): (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn.query_row(
+        "SELECT name, pack || ' ' || folder, instrument, genre, kind FROM files WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let tags = search_words(inst.as_deref(), genre.as_deref(), kind.as_deref());
+    // The name is indexed both as typed and split into words, so "darkkick"
+    // and "dark kick" both find "DarkKick_01".
+    let name_words = format!("{name} {}", tags::words(&name).join(" "));
+    let folder_words = format!("{folder} {}", tags::words(&folder).join(" "));
+    conn.execute("DELETE FROM search WHERE rowid = ?1", [id])?;
+    conn.execute(
+        "INSERT INTO search (rowid, name, folder, tags) VALUES (?1, ?2, ?3, ?4)",
+        params![id, name_words, folder_words, tags],
+    )?;
+    Ok(())
+}
+
+/// Turns what the user typed into an FTS5 query: every word must match the
+/// start of some word in the name, folder or tags.
+fn fts_query(text: &str) -> Option<String> {
+    let words = tags::words(text);
+    if words.is_empty() {
+        return None;
+    }
+    Some(
+        words
+            .iter()
+            .map(|w| format!("\"{}\"*", w.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" AND "),
+    )
+}
+
+fn floats_to_blob(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+fn blob_to_floats(b: &[u8]) -> Vec<f32> {
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn peaks_to_blob(peaks: &[(f32, f32)]) -> Vec<u8> {
+    // One byte per value is plenty for a drawing.
+    peaks
+        .iter()
+        .flat_map(|&(lo, hi)| {
+            [
+                (lo.clamp(-1.0, 1.0) * 127.0) as i8 as u8,
+                (hi.clamp(-1.0, 1.0) * 127.0) as i8 as u8,
+            ]
+        })
+        .collect()
+}
+
+fn blob_to_peaks(b: &[u8]) -> Vec<(f32, f32)> {
+    b.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| (c[0] as i8 as f32 / 127.0, c[1] as i8 as f32 / 127.0))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::Key;
+
+    fn nf(rel: &str, fp: &str) -> NewFile {
+        NewFile {
+            rel_path: rel.into(),
+            size: 100,
+            mtime: 1,
+            fingerprint: fp.into(),
+        }
+    }
+
+    fn lib_with(files: &[(&str, &str)]) -> (Library, i64) {
+        let mut lib = Library::in_memory().unwrap();
+        let root = lib.add_root(Path::new("/samples")).unwrap();
+        let new: Vec<_> = files.iter().map(|(r, f)| nf(r, f)).collect();
+        lib.apply_scan(root, "samples", &new, &[], &[]).unwrap();
+        (lib, root)
+    }
+
+    fn analysis(is_loop: bool, bpm: Option<f32>) -> Analysis {
+        Analysis {
+            duration_secs: 1.0,
+            is_loop,
+            bpm,
+            key: Some(Key {
+                tonic: 9,
+                minor: true,
+                confidence: 0.9,
+            }),
+            root_note: Some(33),
+            loudness_lufs: -10.0,
+            peak_db: -1.0,
+            brightness_hz: 2000.0,
+            attack_ms: 5.0,
+            tail_ms: 200.0,
+        }
+    }
+
+    #[test]
+    fn scan_tags_and_search() {
+        let (lib, _) = lib_with(&[
+            ("Trap Kit/Kicks/Hard Kick.wav", "a"),
+            ("Trap Kit/Snares/Snr 01.wav", "b"),
+            ("Funk BR/Loops/Batida 130 BPM.wav", "c"),
+        ]);
+        let all = lib.query(&Query::default()).unwrap();
+        assert_eq!(all.len(), 3);
+        let kicks = lib
+            .query(&Query {
+                instrument: Some("kick".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(kicks[0].name, "Hard Kick");
+        // Portuguese word finds an English-named file through the tags.
+        let caixa = lib
+            .query(&Query {
+                text: "caixa".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(caixa.len(), 1);
+        assert_eq!(caixa[0].name, "Snr 01");
+        let prefix = lib
+            .query(&Query {
+                text: "har kic".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(prefix.len(), 1);
+        let funk = lib
+            .query(&Query {
+                genre: Some("funk_br".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(funk[0].bpm, Some(130.0));
+        assert_eq!(funk[0].kind, Some(Kind::Loop));
+        assert_eq!(lib.facet("pack").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn sources_keep_their_rank() {
+        let (lib, _) = lib_with(&[("Loops/Groove 140 BPM.wav", "a"), ("x/thing.wav", "b")]);
+        let rows = lib
+            .query(&Query {
+                sort: Sort::Name,
+                ..Default::default()
+            })
+            .unwrap();
+        let groove = rows
+            .iter()
+            .find(|r| r.name.starts_with("Groove"))
+            .unwrap()
+            .id;
+        let thing = rows.iter().find(|r| r.name == "thing").unwrap().id;
+        // The measured BPM doesn't replace the one in the name.
+        lib.save_analysis(groove, &analysis(true, Some(70.0)), &[(-0.5, 0.5)])
+            .unwrap();
+        assert_eq!(lib.row(groove).unwrap().unwrap().bpm, Some(140.0));
+        // But it fills in where the name was silent.
+        lib.save_analysis(thing, &analysis(true, Some(92.0)), &[])
+            .unwrap();
+        let r = lib.row(thing).unwrap().unwrap();
+        assert_eq!(
+            (r.bpm, r.kind, r.key),
+            (Some(92.0), Some(Kind::Loop), Some((9, true)))
+        );
+        assert!(r.analyzed);
+        // The classifier can't override the user.
+        lib.set_user_instrument(thing, Some("perc")).unwrap();
+        lib.set_label(thing, "instrument", Some("kick"), Source::Ai, Some(0.9))
+            .unwrap();
+        assert_eq!(
+            lib.row(thing).unwrap().unwrap().instrument.as_deref(),
+            Some("perc")
+        );
+        lib.set_user_instrument(thing, None).unwrap();
+        lib.set_label(thing, "instrument", Some("kick"), Source::Ai, Some(0.9))
+            .unwrap();
+        let r = lib.row(thing).unwrap().unwrap();
+        assert_eq!(
+            (r.instrument.as_deref(), r.instrument_src),
+            (Some("kick"), Some(Source::Ai))
+        );
+        assert_eq!(lib.waveform(groove).unwrap().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn moves_keep_favorites_and_analysis() {
+        let (mut lib, root) = lib_with(&[("Old/kick.wav", "fp1")]);
+        let id = lib.query(&Query::default()).unwrap()[0].id;
+        lib.set_favorite(id, true).unwrap();
+        lib.save_analysis(id, &analysis(false, None), &[]).unwrap();
+        // Renamed on disk: the old path is gone and a new one with the same
+        // fingerprint appears.
+        lib.apply_scan(
+            root,
+            "samples",
+            &[nf("New/Snare Renamed.wav", "fp1")],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let rows = lib.query(&Query::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert!(rows[0].favorite && rows[0].analyzed);
+        assert_eq!(rows[0].instrument.as_deref(), Some("snare"));
+        assert_eq!(
+            lib.stats().unwrap(),
+            Stats {
+                files: 1,
+                analyzed: 1,
+                embedded: 0
+            }
+        );
+    }
+
+    #[test]
+    fn missing_files_are_hidden_then_purged() {
+        let (mut lib, root) = lib_with(&[("a.wav", "1"), ("b.wav", "2")]);
+        let rows = lib
+            .query(&Query {
+                sort: Sort::Name,
+                ..Default::default()
+            })
+            .unwrap();
+        lib.apply_scan(root, "samples", &[], &[], &[rows[0].id])
+            .unwrap();
+        assert_eq!(lib.query(&Query::default()).unwrap().len(), 1);
+        assert_eq!(lib.purge_missing().unwrap(), 1);
+    }
+
+    #[test]
+    fn embeddings_collections_duplicates_keys() {
+        let (lib, _) = lib_with(&[("a.wav", "same"), ("b.wav", "same"), ("c.wav", "other")]);
+        let ids: Vec<i64> = lib
+            .query(&Query {
+                sort: Sort::Name,
+                ..Default::default()
+            })
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        lib.save_embedding(ids[0], "m", &[1.0, 0.0]).unwrap();
+        lib.save_embedding(ids[1], "m", &[0.0, 1.0]).unwrap();
+        let (eids, flat) = lib.embeddings("m", 2).unwrap();
+        assert_eq!(eids, ids[..2]);
+        assert_eq!(flat, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(lib.pending_embeddings("m", 10).unwrap().len(), 1);
+        let c = lib.create_collection("Beat do Hugo").unwrap();
+        lib.add_to_collection(c, ids[2]).unwrap();
+        let in_c = lib
+            .query(&Query {
+                collection: Some(c),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(in_c.len(), 1);
+        assert_eq!(lib.collections().unwrap()[0].files, 1);
+        assert_eq!(lib.exact_duplicates().unwrap(), vec![vec![ids[0], ids[1]]]);
+        assert_eq!(relative_key(9, true), (0, false));
+        assert_eq!(relative_key(0, false), (9, true));
+        lib.set_setting("lang", "pt").unwrap();
+        assert_eq!(lib.setting("lang").unwrap().as_deref(), Some("pt"));
+    }
+}

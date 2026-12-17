@@ -5,5 +5,7 @@ pub mod analysis;
 pub mod audio;
 #[cfg(feature = "clap")]
 pub mod clap;
+pub mod db;
+pub mod scan;
 pub mod stretch;
 pub mod tags;
