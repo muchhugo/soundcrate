@@ -1,0 +1,185 @@
+# Phase 0: the three technical tests that decide the stack before the app is built.
+name: Phase 0
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The engine on all three systems: decoding, resampling, CLAP plumbing.
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Test
+        run: cargo test --locked -p soundcrate_core
+
+  # Test 2: CLAP exported to ONNX and run from Rust gives the same vectors as
+  # the original model in Python.
+  clap:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Python packages
+        run: |
+          pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.16.0
+          pip install --quiet -r models/requirements.txt
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-larger-clap-music-v1
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Test sounds
+        run: python models/make_test_sounds.py testdata
+      - name: Export CLAP to ONNX
+        run: |
+          python models/export_clap.py --model laion/larger_clap_music --out build/clap_audio.onnx
+          echo "::notice title=Export::$(tr -d '\n' < build/clap_audio.export.json)"
+      - name: Embed with Rust
+        run: |
+          cargo build --release --locked -p soundcrate_core
+          ./target/release/soundcrate embed --model build/clap_audio.onnx \
+            --dump build/prepared --out build/rust.json testdata/*.wav 2> build/embed.log \
+            || { cat build/embed.log; exit 1; }
+          cat build/embed.log
+          echo "::notice title=Rust on Linux::$(grep '^summary:' build/embed.log)"
+      - name: Compare with Python
+        run: python models/reference.py --model laion/larger_clap_music --rust build/rust.json --dump build/prepared
+      - name: Similar sounds by the Rust vectors
+        run: ./target/release/soundcrate similar --model build/clap_audio.onnx testdata/*.wav
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clap-onnx
+          path: build/clap_audio.onnx
+          retention-days: 7
+
+  # Test 2, timings: the same model on a Mac and on Windows.
+  clap-speed:
+    needs: clap
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: clap-onnx
+          path: build
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Embed with Rust
+        run: |
+          pip install --quiet numpy==2.5.5
+          python models/make_test_sounds.py testdata
+          cargo build --release --locked -p soundcrate_core
+          ./target/release/soundcrate similar --model build/clap_audio.onnx testdata/*.wav 2> build/embed.log \
+            || { cat build/embed.log; exit 1; }
+          cat build/embed.log
+          echo "::notice title=Rust on ${{ runner.os }} ${{ runner.arch }}::$(grep '^summary:' build/embed.log)"
+
+  # Test 1: the window that lists samples, plays them and drags them out.
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev \
+            libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libasound2-dev \
+            mesa-vulkan-drivers xvfb
+      - name: Test sounds
+        run: |
+          pip install --quiet numpy==2.5.5
+          python models/make_test_sounds.py testdata
+
+      - name: Build (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          scripts/mac-app.sh build
+          echo "BIN=build/Soundcrate.app/Contents/MacOS/soundcrate-desktop" >> "$GITHUB_ENV"
+      - name: Build (Windows, Linux)
+        if: runner.os != 'macOS'
+        run: |
+          cargo build --release --locked -p soundcrate-desktop
+          echo "BIN=target/release/soundcrate-desktop" >> "$GITHUB_ENV"
+
+      # Opens the window with the test sounds and fails if it closes on its own.
+      - name: Smoke test
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; else run=""; fi
+          $run "$BIN" testdata > smoke.log 2>&1 &
+          pid=$!
+          sleep 15
+          if ! kill -0 "$pid" 2>/dev/null; then
+            cat smoke.log
+            echo "::error::The window closed on its own"
+            exit 1
+          fi
+          kill "$pid" || true
+          cat smoke.log
+
+      - name: Package (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          cd build
+          ditto -c -k --keepParent Soundcrate.app Soundcrate-mac.zip
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          mkdir -p build
+          cp target/release/soundcrate-desktop.exe build/Soundcrate.exe
+          cd build && 7z a -tzip Soundcrate-windows.zip Soundcrate.exe
+      - uses: actions/upload-artifact@v4
+        if: runner.os != 'Linux'
+        with:
+          name: Soundcrate-${{ runner.os }}
+          path: build/Soundcrate-*.zip
+          retention-days: 30

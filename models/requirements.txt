@@ -1,0 +1,7 @@
+# Only for the phase 0 model tests, not for the app.
+# torch comes from the CPU index in CI: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.16.0
+numpy==2.5.5
+onnx==1.23.2
+onnxruntime==1.32.0
+onnxscript==0.7.2
+transformers==5.27.1

@@ -1,0 +1,27 @@
+[package]
+name = "soundcrate-desktop"
+description = "Phase 0 test: a GPUI window that lists samples, plays one on click and drags it into a DAW."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "soundcrate-desktop"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"] }
+raw-window-handle = "0.6"
+futures = { version = "0.3", default-features = false, features = ["std"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+drag = "2.2.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Compiles GPUI's Metal shaders when the app starts, so building needs no Metal toolchain.
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }

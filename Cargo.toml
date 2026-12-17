@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["core", "desktop"]
+default-members = ["core"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+authors = ["Hugo Masuk"]
+license = "MIT"
+repository = "https://github.com/muchhugo/soundcrate"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
