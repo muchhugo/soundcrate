@@ -6,3 +6,4 @@ pub mod audio;
 #[cfg(feature = "clap")]
 pub mod clap;
 pub mod stretch;
+pub mod tags;
