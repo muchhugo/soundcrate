@@ -29,9 +29,77 @@ impl MonoAudio {
     }
 }
 
+/// A decoded sound with its channels kept apart.
+#[derive(Debug, Clone)]
+pub struct PlanarAudio {
+    pub sample_rate: u32,
+    pub channels: Vec<Vec<f32>>,
+}
+
 /// Decodes the whole file. `max_secs` stops early, which keeps a long loop from
 /// being read entirely when only its start is needed.
 pub fn decode_mono(path: &Path, max_secs: Option<f64>) -> Result<MonoAudio> {
+    let mut samples: Vec<f32> = Vec::new();
+    let (sample_rate, channels) = decode_with(path, max_secs, |inter, channels| {
+        if channels <= 1 {
+            samples.extend_from_slice(inter);
+        } else {
+            let scale = 1.0 / channels as f32;
+            samples.extend(
+                inter
+                    .chunks_exact(channels)
+                    .map(|frame| frame.iter().sum::<f32>() * scale),
+            );
+        }
+    })?;
+    if let Some(l) = frame_limit(max_secs, sample_rate) {
+        samples.truncate(l);
+    }
+    Ok(MonoAudio {
+        sample_rate,
+        channels,
+        samples,
+    })
+}
+
+/// Decodes the whole file, one buffer per channel, all the same length.
+pub fn decode_planar(path: &Path) -> Result<PlanarAudio> {
+    let mut planar: Vec<Vec<f32>> = Vec::new();
+    let (sample_rate, _) = decode_with(path, None, |inter, channels| {
+        let channels = channels.max(1);
+        if planar.len() < channels {
+            let len = planar.first().map_or(0, Vec::len);
+            planar.resize(channels, vec![0.0; len]);
+        }
+        for frame in inter.chunks_exact(channels) {
+            for (dst, &s) in planar.iter_mut().zip(frame) {
+                dst.push(s);
+            }
+        }
+        // A channel the stream stopped sending stays aligned with silence.
+        let len = planar[..channels].iter().map(Vec::len).max().unwrap_or(0);
+        for ch in &mut planar[channels..] {
+            ch.resize(len, 0.0);
+        }
+    })?;
+    Ok(PlanarAudio {
+        sample_rate,
+        channels: planar,
+    })
+}
+
+fn frame_limit(max_secs: Option<f64>, sample_rate: u32) -> Option<usize> {
+    max_secs.map(|s| (s * f64::from(sample_rate)).ceil() as usize)
+}
+
+/// Runs symphonia over the file and hands each decoded packet to `sink` as
+/// interleaved samples with its channel count. Returns the sample rate and the
+/// last channel count seen.
+fn decode_with(
+    path: &Path,
+    max_secs: Option<f64>,
+    mut sink: impl FnMut(&[f32], usize),
+) -> Result<(u32, usize)> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -61,13 +129,13 @@ pub fn decode_mono(path: &Path, max_secs: Option<f64>) -> Result<MonoAudio> {
         .make(&track.codec_params, &DecoderOptions::default())
         .with_context(|| format!("no decoder for {}", path.display()))?;
 
-    let limit = max_secs.map(|s| (s * f64::from(sample_rate)).ceil() as usize);
+    let limit = frame_limit(max_secs, sample_rate);
     let mut channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(0);
-    let mut samples: Vec<f32> = Vec::new();
+    let mut frames = 0usize;
     let mut buf: Option<SampleBuffer<f32>> = None;
 
     loop {
-        if limit.is_some_and(|l| samples.len() >= l) {
+        if limit.is_some_and(|l| frames >= l) {
             break;
         }
         let packet = match format.next_packet() {
@@ -94,28 +162,13 @@ pub fn decode_mono(path: &Path, max_secs: Option<f64>) -> Result<MonoAudio> {
         };
         sb.copy_interleaved_ref(decoded);
         let inter = sb.samples();
-        if channels <= 1 {
-            samples.extend_from_slice(inter);
-        } else {
-            let scale = 1.0 / channels as f32;
-            samples.extend(
-                inter
-                    .chunks_exact(channels)
-                    .map(|frame| frame.iter().sum::<f32>() * scale),
-            );
-        }
-    }
-    if let Some(l) = limit {
-        samples.truncate(l);
+        frames += inter.len() / channels.max(1);
+        sink(inter, channels);
     }
     if channels == 0 {
         bail!("no channels in {}", path.display());
     }
-    Ok(MonoAudio {
-        sample_rate,
-        channels,
-        samples,
-    })
+    Ok((sample_rate, channels))
 }
 
 /// Converts mono samples to another rate (band-limited FFT resampler).
@@ -208,6 +261,20 @@ mod tests {
         let crossings = mid.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
         let per_sec = crossings as f64 / (mid.len() as f64 / to as f64);
         assert!((per_sec - 1000.0).abs() < 5.0, "got {per_sec}");
+    }
+
+    #[test]
+    fn planar_keeps_channels_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("st.wav");
+        let frames: Vec<Vec<f32>> = (0..4410).map(|_| vec![0.5, -0.25]).collect();
+        write_wav(&p, 44100, 2, &frames);
+        let a = decode_planar(&p).unwrap();
+        assert_eq!(a.sample_rate, 44100);
+        assert_eq!(a.channels.len(), 2);
+        assert!(a.channels.iter().all(|c| c.len() == 4410));
+        assert!(a.channels[0].iter().all(|s| (s - 0.5).abs() < 1e-3));
+        assert!(a.channels[1].iter().all(|s| (s + 0.25).abs() < 1e-3));
     }
 
     #[test]
