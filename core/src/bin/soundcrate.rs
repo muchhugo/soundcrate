@@ -2,17 +2,23 @@
 //!
 //!   soundcrate embed --model clap_audio.onnx [--dump DIR] [--out FILE] FILES...
 //!   soundcrate similar --model clap_audio.onnx FILES...
+//!   soundcrate text --model clap_text.onnx --tokenizer tokenizer.json [--out FILE] PHRASES...
+//!   soundcrate search --model clap_audio.onnx --text-model clap_text.onnx
+//!       --tokenizer tokenizer.json --query PHRASE [--query PHRASE...] FILES...
 //!
 //! `embed` writes a JSON list of {file, decode_ms, embed_ms, embedding}. With
 //! --dump it also writes each prepared 10 s clip as raw little-endian f32, so the
 //! Python reference can embed exactly the same input.
+//!
+//! `text` writes a JSON list of {text, ids, embedding} for the Python text
+//! reference. `search` ranks the files for each typed phrase.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use soundcrate_core::clap::{self, ClapAudio};
+use soundcrate_core::clap::{self, ClapAudio, ClapText};
 
 #[derive(Serialize)]
 struct Row {
@@ -22,30 +28,69 @@ struct Row {
     embedding: Vec<f32>,
 }
 
+#[derive(Serialize)]
+struct TextRow {
+    text: String,
+    ids: Vec<u32>,
+    embedding: Vec<f32>,
+}
+
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  soundcrate embed --model FILE [--dump DIR] [--out FILE] AUDIO...\n  soundcrate similar --model FILE AUDIO..."
+        "usage:\n  soundcrate embed --model FILE [--dump DIR] [--out FILE] AUDIO...\n  soundcrate similar --model FILE AUDIO...\n  soundcrate text --model FILE --tokenizer FILE [--out FILE] PHRASE...\n  soundcrate search --model FILE --text-model FILE --tokenizer FILE --query PHRASE... AUDIO..."
     );
     std::process::exit(2)
 }
 
+#[derive(Default)]
+struct Args {
+    model: Option<PathBuf>,
+    text_model: Option<PathBuf>,
+    tokenizer: Option<PathBuf>,
+    dump: Option<PathBuf>,
+    out: Option<PathBuf>,
+    queries: Vec<String>,
+    rest: Vec<String>,
+}
+
 fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let cmd = args.next().unwrap_or_else(|| usage());
-    let mut model: Option<PathBuf> = None;
-    let mut dump: Option<PathBuf> = None;
-    let mut out: Option<PathBuf> = None;
-    let mut files: Vec<PathBuf> = Vec::new();
-    while let Some(a) = args.next() {
+    let mut it = std::env::args().skip(1);
+    let cmd = it.next().unwrap_or_else(|| usage());
+    let mut args = Args::default();
+    while let Some(a) = it.next() {
         match a.as_str() {
-            "--model" => model = args.next().map(PathBuf::from),
-            "--dump" => dump = args.next().map(PathBuf::from),
-            "--out" => out = args.next().map(PathBuf::from),
+            "--model" => args.model = it.next().map(PathBuf::from),
+            "--text-model" => args.text_model = it.next().map(PathBuf::from),
+            "--tokenizer" => args.tokenizer = it.next().map(PathBuf::from),
+            "--dump" => args.dump = it.next().map(PathBuf::from),
+            "--out" => args.out = it.next().map(PathBuf::from),
+            "--query" => args.queries.extend(it.next()),
             "-h" | "--help" => usage(),
-            _ => files.push(PathBuf::from(a)),
+            _ => args.rest.push(a),
         }
     }
-    let Some(model) = model else { usage() };
+    match cmd.as_str() {
+        "embed" | "similar" => audio(&cmd, args),
+        "text" => text(args),
+        "search" => search(args),
+        _ => usage(),
+    }
+}
+
+fn write_json<T: Serialize>(value: &T, out: Option<&Path>) -> Result<()> {
+    let json = serde_json::to_string_pretty(value)?;
+    match out {
+        Some(p) => std::fs::write(p, json).with_context(|| format!("writing {}", p.display())),
+        None => {
+            println!("{json}");
+            Ok(())
+        }
+    }
+}
+
+fn audio(cmd: &str, args: Args) -> Result<()> {
+    let Some(model) = args.model else { usage() };
+    let files: Vec<PathBuf> = args.rest.iter().map(PathBuf::from).collect();
     if files.is_empty() {
         bail!("no audio files given");
     }
@@ -54,18 +99,10 @@ fn main() -> Result<()> {
     let load_ms = t.elapsed().as_secs_f64() * 1e3;
     eprintln!("model loaded in {load_ms:.0} ms");
 
-    let (rows, clips) = embed_all(&mut clap, &files, dump.as_deref())?;
+    let (rows, clips) = embed_all(&mut clap, &files, args.dump.as_deref())?;
     summary(&mut clap, &rows, &clips, load_ms)?;
-    match cmd.as_str() {
-        "embed" => {
-            let json = serde_json::to_string_pretty(&rows)?;
-            match out {
-                Some(p) => {
-                    std::fs::write(&p, json).with_context(|| format!("writing {}", p.display()))?
-                }
-                None => println!("{json}"),
-            }
-        }
+    match cmd {
+        "embed" => write_json(&rows, args.out.as_deref())?,
         "similar" => {
             for a in &rows {
                 let mut near: Vec<(f32, &str)> = rows
@@ -83,6 +120,86 @@ fn main() -> Result<()> {
             }
         }
         _ => usage(),
+    }
+    Ok(())
+}
+
+fn load_text(model: Option<&Path>, tokenizer: Option<&Path>) -> Result<ClapText> {
+    let (Some(model), Some(tokenizer)) = (model, tokenizer) else {
+        usage()
+    };
+    let t = Instant::now();
+    let clap = ClapText::load(model, tokenizer)?;
+    eprintln!(
+        "text model loaded in {:.0} ms",
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    Ok(clap)
+}
+
+/// Embeds phrases, as one batch and one at a time, and checks both agree.
+fn text(args: Args) -> Result<()> {
+    if args.rest.is_empty() {
+        bail!("no phrases given");
+    }
+    let mut clap = load_text(args.model.as_deref(), args.tokenizer.as_deref())?;
+    let texts: Vec<&str> = args.rest.iter().map(String::as_str).collect();
+    let ids = clap.token_ids(&texts)?;
+    let t = Instant::now();
+    let batched = clap.embed(&texts)?;
+    let batch_ms = t.elapsed().as_secs_f64() * 1e3;
+    let mut single_ms = Vec::new();
+    let mut same = 1.0f32;
+    for (text, b) in texts.iter().zip(&batched) {
+        let t = Instant::now();
+        let one = clap.embed(&[text])?.remove(0);
+        single_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        same = same.min(clap::cosine(&one, b));
+    }
+    eprintln!(
+        "summary: {} phrases, embed {:.1} ms one at a time, {:.1} ms each in a batch (batch vs single cosine {same:.6})",
+        texts.len(),
+        median(single_ms),
+        batch_ms / texts.len() as f64,
+    );
+    let rows: Vec<TextRow> = texts
+        .iter()
+        .zip(ids)
+        .zip(batched)
+        .map(|((text, ids), embedding)| TextRow {
+            text: text.to_string(),
+            ids,
+            embedding,
+        })
+        .collect();
+    write_json(&rows, args.out.as_deref())
+}
+
+/// Ranks audio files for each typed phrase, the way the app's search will.
+fn search(args: Args) -> Result<()> {
+    let Some(model) = args.model.as_deref() else {
+        usage()
+    };
+    if args.queries.is_empty() || args.rest.is_empty() {
+        usage()
+    }
+    let mut text_clap = load_text(args.text_model.as_deref(), args.tokenizer.as_deref())?;
+    let mut audio_clap = ClapAudio::load(model)?;
+    let files: Vec<PathBuf> = args.rest.iter().map(PathBuf::from).collect();
+    let (rows, _) = embed_all(&mut audio_clap, &files, None)?;
+    let queries: Vec<&str> = args.queries.iter().map(String::as_str).collect();
+    for (q, qv) in queries.iter().zip(text_clap.embed(&queries)?) {
+        let mut ranked: Vec<(f32, &str)> = rows
+            .iter()
+            .map(|r| (clap::cosine(&qv, &r.embedding), r.file.as_str()))
+            .collect();
+        ranked.sort_by(|x, y| y.0.total_cmp(&x.0));
+        let top: Vec<String> = ranked
+            .iter()
+            .take(3)
+            .map(|(s, f)| format!("{} ({s:.3})", name(f)))
+            .collect();
+        println!("{q}: {}", top.join(", "));
     }
     Ok(())
 }

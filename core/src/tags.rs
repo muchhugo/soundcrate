@@ -401,7 +401,7 @@ fn fold_accents(c: char) -> char {
 fn contains_phrase(words: &[String], phrase: &str) -> bool {
     let parts: Vec<&str> = phrase.split(' ').collect();
     let glued: String = parts.concat();
-    if words.iter().any(|w| *w == glued) {
+    if words.contains(&glued) {
         return true;
     }
     if parts.len() > 1 {

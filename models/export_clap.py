@@ -71,7 +71,8 @@ class ClapAudioEmbed(nn.Module):
 
 
 def random_model() -> tuple[ClapModel, ClapFeatureExtractor]:
-    """Untrained model shaped like laion/larger_clap_music (audio side)."""
+    """Untrained model shaped like laion/larger_clap_music. The text side keeps
+    ClapTextConfig's defaults, the RoBERTa-base shape the real model uses."""
     config = ClapConfig(
         audio_config=dict(
             hidden_size=1024,
@@ -79,7 +80,7 @@ def random_model() -> tuple[ClapModel, ClapFeatureExtractor]:
             patch_embeds_hidden_size=128,
             enable_fusion=False,
         ),
-        text_config=dict(num_hidden_layers=1),
+        text_config=dict(),
         projection_dim=512,
     )
     torch.manual_seed(0)

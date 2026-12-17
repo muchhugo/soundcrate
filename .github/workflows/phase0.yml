@@ -50,7 +50,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   # Test 2: CLAP exported to ONNX and run from Rust gives the same vectors as
-  # the original model in Python.
+  # the original model in Python, for sounds and for typed phrases.
   clap:
     runs-on: ubuntu-24.04
     steps:
@@ -76,6 +76,10 @@ jobs:
         run: |
           python models/export_clap.py --model laion/larger_clap_music --out build/clap_audio.onnx
           echo "::notice title=Export::$(tr -d '\n' < build/clap_audio.export.json)"
+      - name: Export CLAP text to ONNX
+        run: |
+          python models/export_clap_text.py --model laion/larger_clap_music --out build/clap_text.onnx
+          echo "::notice title=Export text::$(tr -d '\n' < build/clap_text.export.json)"
       - name: Embed with Rust
         run: |
           cargo build --release --locked -p soundcrate_core
@@ -88,10 +92,34 @@ jobs:
         run: python models/reference.py --model laion/larger_clap_music --rust build/rust.json --dump build/prepared
       - name: Similar sounds by the Rust vectors
         run: ./target/release/soundcrate similar --model build/clap_audio.onnx testdata/*.wav
+      - name: Embed text with Rust
+        run: |
+          mapfile -t phrases < <(python models/reference_text.py --list)
+          ./target/release/soundcrate text --model build/clap_text.onnx --tokenizer build/tokenizer.json \
+            --out build/rust_text.json "${phrases[@]}" 2> build/text.log \
+            || { cat build/text.log; exit 1; }
+          cat build/text.log
+          echo "::notice title=Rust text on Linux::$(grep '^summary:' build/text.log)"
+      - name: Compare text with Python
+        run: python models/reference_text.py --model laion/larger_clap_music --rust build/rust_text.json --audio build/rust.json
+      - name: Search sounds by text with the Rust vectors
+        run: |
+          ./target/release/soundcrate search --model build/clap_audio.onnx --text-model build/clap_text.onnx \
+            --tokenizer build/tokenizer.json --query "dark dry kick" --query "bright open hi hat" \
+            --query "808 bass with long tail" --query "lofi piano loop" testdata/*.wav
+      # Only a report: how much smaller int8 copies are and how close their vectors stay.
+      - name: Int8 copies
+        continue-on-error: true
+        run: |
+          python models/quantize_clap.py --audio build/clap_audio.onnx --text build/clap_text.onnx \
+            --tokenizer build/tokenizer.json --clips build/prepared
       - uses: actions/upload-artifact@v4
         with:
           name: clap-onnx
-          path: build/clap_audio.onnx
+          path: |
+            build/clap_audio.onnx
+            build/clap_text.onnx
+            build/tokenizer.json
           retention-days: 7
 
   # Test 2, timings: the same model on a Mac and on Windows.
