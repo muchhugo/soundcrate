@@ -192,6 +192,10 @@ pub fn classify(
     let mut sims: Vec<(f32, usize)> = Vec::with_capacity(examples.len());
     for &id in targets {
         let Some(v) = index.get(id) else { continue };
+        // Files that couldn't be read have an empty vector.
+        if dot(v, v) < 0.5 {
+            continue;
+        }
         sims.clear();
         for (i, e) in examples.iter().enumerate() {
             if ex_ids[i] != id {
