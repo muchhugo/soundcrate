@@ -7,46 +7,79 @@ on click and lets you drag them straight into your DAW.
 
 [Leia em português](README.pt-BR.md)
 
+## What it does
+
+- **Library**: add any number of sample folders. Soundcrate scans them, keeps
+  watching for new files, notices files that moved, and copes with a drive
+  that isn't plugged in.
+- **Reads the names**: instrument, loop or one shot, BPM, key, genre and pack
+  from file and folder names (`FBR_Kick_01.wav`, `Dark_Melody_140_Am.wav`),
+  in English and Portuguese.
+- **Listens**: measures length, BPM, key, root note, loudness and brightness,
+  and with the AI model, turns every sound into a vector.
+- **Similar sounds**: the ≈ button lists the closest sounds in the library.
+  You can also search by a phrase ("dark dry kick", "lofi piano loop") or drop
+  any audio file on the window to find sounds like it.
+- **Suggests labels**: sounds with no name to go by get an instrument and
+  genre from their nearest labelled neighbours, marked as a suggestion with
+  how sure it is. Every label can be corrected, and corrections win.
+- **Browse**: search, filters (type, instrument, genre, BPM, key and
+  compatible keys), favorites, collections, recent, duplicates.
+- **Preview and drag**: plays on click, with the waveform. Select part of the
+  waveform to keep a section, or turn on "In project" to hear and drag a copy
+  in your project's key and tempo. Drag any row, or the prepared copy, into
+  Ableton Live, FL Studio or any DAW.
+- **Private**: everything stays on your computer. No account, no network.
+- **Languages**: Portuguese, English and Spanish.
+
 ## Status
 
-Phase 0: three small technical tests before the app is built.
+Version 0.1.0, the first complete build for testing. The CI workflow builds it
+for macOS and Windows on every change, and keeps the model files as a separate
+download. What still needs a real computer to confirm is listed in
+[docs/testing.md](docs/testing.md). The phase 0 results that chose the stack
+are in [docs/phase0.md](docs/phase0.md).
 
-| Test | Where | What it shows |
-|---|---|---|
-| 1. Window, preview, drag out | `desktop/` | A GPUI window lists a folder, plays a sample on click and drags it into Ableton Live and FL Studio on macOS and Windows. |
-| 2. CLAP in Rust | `core/`, `models/` | The CLAP audio model exported to ONNX and run from Rust gives the same vectors as the original in Python, and how long it takes per file. |
-| 3. Model license | below | The weights can ship inside a free app. |
+## Trying it
 
-The CI workflow `Phase 0` runs all three on macOS, Windows and Linux and keeps
-the test builds of the window as downloads. Results so far are in
-[docs/phase0.md](docs/phase0.md).
+1. On GitHub, open **Actions**, the latest green **CI** run, and download
+   `Soundcrate-macOS` or `Soundcrate-Windows`, plus `Soundcrate-models`.
+2. Unzip the app. On a Mac, the build is not notarized yet, so run this once
+   in Terminal before opening it:
+   `xattr -dr com.apple.quarantine Soundcrate.app`
+3. Unzip `Soundcrate-models` anywhere, open **Settings** in Soundcrate and
+   choose that folder under the AI model. Without it everything works except
+   similar sounds, phrase search and label suggestions.
+4. Add your sample folders and let it analyse. It works while you browse.
 
-### Model
+## Model
 
 [`laion/larger_clap_music`](https://huggingface.co/laion/larger_clap_music),
-a CLAP model trained on music, released under Apache-2.0. Its audio half is
-exported with `models/export_clap.py` into one ONNX file that takes raw 48 kHz
-samples and returns a 512-number vector; the mel spectrogram is inside the
-graph, so the app only decodes, resamples and pads.
+a CLAP model trained on music, released under Apache-2.0. Its audio and text
+halves are exported with `models/export_clap.py` and
+`models/export_clap_text.py` into ONNX files; the mel spectrogram is inside
+the audio graph, so the app only decodes, resamples and pads.
 
 ## Layout
 
-- `core/`: the engine in Rust. Reads any common audio file, resamples it, and
-  runs CLAP through ONNX Runtime. `soundcrate embed` and `soundcrate similar`
-  are the command line for the tests.
-- `desktop/`: the GPUI window.
+- `core/`: the engine in Rust: decoding, analysis (BPM, key, loudness),
+  name reading, the SQLite library with full-text search, folder scanning,
+  CLAP through ONNX Runtime, similar-sound search and label suggestions, and
+  pitch and tempo changes. `soundcrate` is its command line for tests.
+- `desktop/`: the GPUI app.
 - `models/`: Python scripts that export the model and check the Rust output
   against it. They are only for development; the app does not need Python.
 
 ## Building
 
 ```sh
-cargo test -p soundcrate_core          # engine
-cargo run -p soundcrate-desktop -- ~/Samples   # window
+cargo test -p soundcrate_core                    # engine
+cargo run -p soundcrate-desktop -- ~/Samples     # app, adding a folder
 ```
 
-On Linux the window needs the X11, Wayland, Vulkan, fontconfig and ALSA
-development packages (see `.github/workflows/phase0.yml`).
+On Linux the app needs the X11, Wayland, Vulkan, fontconfig and ALSA
+development packages (see `.github/workflows/ci.yml`). Set `SOUNDCRATE_DATA`
+to keep a test library apart from your own.
 
 ## Contributing
 

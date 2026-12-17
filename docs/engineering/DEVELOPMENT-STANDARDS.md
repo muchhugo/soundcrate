@@ -10,21 +10,31 @@ judgment. **Project decisions** are choices made for Soundcrate.
 
 ## Project profile
 
-- **Stage:** phase 0, technical tests before the app. See [the plan's phase 0](../phase0.md).
+- **Stage:** 0.1.0, the first complete build for testing. What still needs a real
+  computer is in [docs/testing.md](../testing.md); the stack decision is in
+  [docs/phase0.md](../phase0.md).
 - **Languages:** Rust (edition 2024, stable 1.100 or newer), Python 3.13 for the
   model scripts in `models/` only.
 - **Packages:**
   - `core/` (`soundcrate_core`): decoding (symphonia), resampling (rubato),
-    CLAP through ONNX Runtime (`ort`), the `soundcrate` command line.
-  - `desktop/` (`soundcrate-desktop`): GPUI 0.3.0 window, playback (rodio),
-    drag out to other apps (`drag` crate on macOS and Windows).
+    analysis (BPM, key, loudness), name reading (`tags`), the SQLite library
+    with FTS5 search (rusqlite), folder scanning, CLAP through ONNX Runtime
+    (`ort`, `tokenizers`), similar-sound search and label suggestions
+    (`similar`), pitch and tempo changes (`stretch`), the `soundcrate`
+    command line.
+  - `desktop/` (`soundcrate-desktop`): GPUI 0.3.0 app, background work
+    (`engine`: scanning with `notify`, analysis, the model), playback (rodio),
+    drag out to other apps (`drag` crate on macOS and Windows), strings in
+    Portuguese, English and Spanish (`i18n`).
   - `models/`: export of `laion/larger_clap_music` to ONNX and checks against
     the Python model. The app never runs Python.
 - **Boundaries:** `desktop` depends on `core`; `core` knows nothing about the UI.
   The ONNX model takes raw 48 kHz mono samples; the mel spectrogram lives
   inside the graph.
-- **Data:** the user's sample folders, read only. No server, no account, no
-  network calls from the app.
+- **Data:** the user's sample folders, read only. The app writes only its own
+  library (`library.db` in the data folder, or `SOUNDCRATE_DATA`) and the
+  prepared copies it makes for dragging, in the system temp folder. No server,
+  no account, no network calls from the app.
 - **Systems:** macOS (Apple silicon and Intel), Windows x64, Linux x64 (Linux
   has no drag out; it copies the path instead).
 
@@ -32,13 +42,14 @@ judgment. **Project decisions** are choices made for Soundcrate.
 
 | Purpose | Command (repository root) | Source | Evidence |
 |---|---|---|---|
-| Format | `cargo fmt --all --check` | rustfmt | Passed locally on Linux at `63deb2f`; CI job `lint` |
-| Lints | `cargo clippy --locked --workspace --all-targets -- -D warnings` | clippy | Passed locally on Linux at `63deb2f`; CI job `lint` |
-| Engine tests | `cargo test --locked -p soundcrate_core` | `core/` | 7 tests passed locally (`ort-dynamic`) and in CI on all three systems |
-| Window | `cargo run -p soundcrate-desktop -- <folder>` | `desktop/` | Opened under Xvfb on Linux; CI smoke test opens it on all three systems |
+| Format | `cargo fmt --all --check` | rustfmt | Passed locally on Linux at `c40968a`; CI job `lint` |
+| Lints | `cargo clippy --locked --workspace --all-targets -- -D warnings` | clippy | Passed locally on Linux at `c40968a` (`ort-dynamic`); CI job `lint` |
+| Engine tests | `cargo test --locked -p soundcrate_core` | `core/` | 46 passed, 2 ignored (need the model) locally (`ort-dynamic`); CI job `core` on all three systems |
+| App tests | `cargo test --locked -p soundcrate-desktop` | `desktop/` | 2 passed locally (every string and label in three languages) |
+| App | `cargo run -p soundcrate-desktop -- <folder>` | `desktop/` | Driven by hand under Xvfb on Linux with test samples; CI job `app` runs it with the real model until every sound is analysed and embedded; CI smoke test opens it on all three systems |
 | Mac app | `scripts/mac-app.sh` | `scripts/` | Runs in CI only (universal, ad-hoc signed) |
 | Export model | `python models/export_clap.py --out build/clap_audio.onnx` | `models/` | Runs in CI job `clap` with the real weights |
-| Compare with Python | `cargo run --release -p soundcrate_core --bin soundcrate -- embed ...` then `python models/reference.py ...` | `.github/workflows/phase0.yml` | CI job `clap`: minimum cosine 1.000000 over 10 files |
+| Compare with Python | `cargo run --release -p soundcrate_core --bin soundcrate -- embed ...` then `python models/reference.py ...` | `.github/workflows/ci.yml` | CI job `clap`: minimum cosine 1.000000 over 10 files |
 
 ## Simplicity and responsibilities
 

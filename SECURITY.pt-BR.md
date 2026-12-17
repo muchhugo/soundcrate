@@ -8,8 +8,8 @@ nos seus arquivos, é levado a sério.
 
 ## Versões com suporte
 
-O Soundcrate está na fase 0 e ainda não tem versão lançada. As correções vão
-para a `main`.
+O Soundcrate 0.1.0 é uma versão de teste do CI e ainda não tem versão
+lançada. As correções vão para a `main`.
 
 ## Como avisar
 
@@ -34,6 +34,9 @@ Ajuda muito saber:
   na lista.
 - O app acessar a internet. Ele não faz nenhuma chamada de rede; só a
   compilação baixa o ONNX Runtime e os scripts do modelo baixam os pesos.
+- Um arquivo na pasta do modelo que faz o app rodar código. Use só o download
+  `Soundcrate-models` do CI deste repositório, ou arquivos que você mesmo
+  exportou com `models/`.
 
 ## O que protege você hoje
 

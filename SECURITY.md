@@ -8,7 +8,8 @@ seriously.
 
 ## Supported versions
 
-Soundcrate is in phase 0 and has no release yet. Fixes go to `main`.
+Soundcrate 0.1.0 is a test build from CI and has no release yet. Fixes go to
+`main`.
 
 ## How to report
 
@@ -32,6 +33,9 @@ It helps a lot to know:
   hand another app a different file than the one shown.
 - The app reaching the network. It makes no network calls; only the build
   downloads ONNX Runtime and the model scripts download the weights.
+- A file in the model folder that makes the app run code. Only use the
+  `Soundcrate-models` download from this repository's CI, or files you
+  exported yourself with `models/`.
 
 ## What protects you today
 
