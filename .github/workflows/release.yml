@@ -1,0 +1,125 @@
+# Publishes GitHub releases from tags.
+#   models-v*  exports the AI model and publishes its files with their SHA-256.
+#              The app downloads them from there on first start.
+#   v*         builds the app for Mac (Apple silicon) and Windows and publishes it
+#              with the notes in .github/release-notes/<tag>.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*", "models-v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  models:
+    if: startsWith(github.ref_name, 'models-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Python packages
+        run: |
+          pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.16.0
+          pip install --quiet -r models/requirements.txt
+      - name: Export CLAP to ONNX
+        run: |
+          python models/export_clap.py --model laion/larger_clap_music --out build/clap_audio.onnx
+          python models/export_clap_text.py --model laion/larger_clap_music --out build/clap_text.onnx
+      - name: Checksums and notes
+        run: |
+          cd build
+          sha256sum clap_audio.onnx clap_text.onnx tokenizer.json > SHA256SUMS
+          {
+            cat ../models/MODEL.md
+            echo
+            echo "## SHA-256"
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+            echo
+            echo "## Sizes"
+            echo
+            echo '```'
+            stat -c '%n %s' clap_audio.onnx clap_text.onnx tokenizer.json
+            echo '```'
+          } > notes.md
+          cat notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd build
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+            --title "AI model ($GITHUB_REF_NAME)" --notes-file notes.md \
+            clap_audio.onnx clap_text.onnx tokenizer.json SHA256SUMS
+
+  app:
+    if: startsWith(github.ref_name, 'v')
+    strategy:
+      matrix:
+        os: [macos-26, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Release notes exist
+        run: test -f ".github/release-notes/$GITHUB_REF_NAME.md"
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build and package (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          scripts/mac-app.sh build
+          cd build && ditto -c -k --keepParent Soundcrate.app "Soundcrate-$GITHUB_REF_NAME-mac.zip"
+      - name: Build and package (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --release --locked -p soundcrate-desktop
+          mkdir -p build
+          cp target/release/soundcrate-desktop.exe build/Soundcrate.exe
+          cp target/release/*.dll build/ 2>/dev/null || true
+          cd build && 7z a -tzip "Soundcrate-$GITHUB_REF_NAME-windows.zip" Soundcrate.exe ./*.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ runner.os }}
+          path: build/Soundcrate-*.zip
+          retention-days: 3
+
+  publish:
+    needs: app
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum Soundcrate-*.zip > SHA256SUMS && cat SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Soundcrate ${GITHUB_REF_NAME#v}" --notes-file ".github/release-notes/$GITHUB_REF_NAME.md" \
+            dist/Soundcrate-*.zip dist/SHA256SUMS
