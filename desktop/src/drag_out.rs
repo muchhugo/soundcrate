@@ -9,33 +9,43 @@
 //!   app's state, so those messages can update the window safely.
 //! - Linux: not done yet. The file's path goes to the clipboard instead.
 
+use std::path::PathBuf;
+
 use gpui::{Context, Window};
 
 use crate::Browser;
-use crate::scan::Sample;
+
+/// How a drag ended, for the status line.
+pub enum Outcome {
+    Dropped,
+    Cancelled,
+    Unknown,
+    Failed(String),
+    /// Linux: the path was copied instead.
+    Copied,
+}
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const ICON: &[u8] = include_bytes!("../assets/drag.png");
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn describe(name: &str, result: Option<drag::DragResult>) -> String {
+fn describe(result: Option<drag::DragResult>) -> Outcome {
     match result {
-        Some(drag::DragResult::Dropped) => format!("{name} foi solto em outro app."),
-        Some(drag::DragResult::Cancel) => format!("Arrastar {name} foi cancelado."),
-        None => format!("Arrastou {name}, sem resposta de onde foi solto."),
+        Some(drag::DragResult::Dropped) => Outcome::Dropped,
+        Some(drag::DragResult::Cancel) => Outcome::Cancelled,
+        None => Outcome::Unknown,
     }
 }
 
 #[cfg(target_os = "macos")]
-pub fn start(sample: Sample, window: &mut Window, cx: &mut Context<Browser>) {
+pub fn start(path: PathBuf, name: String, window: &mut Window, cx: &mut Context<Browser>) {
     use std::sync::Mutex;
 
-    let name = sample.name.to_string();
     let (tx, rx) = futures::channel::oneshot::channel();
     let tx = Mutex::new(Some(tx));
     let started = drag::start_drag(
         &*window,
-        drag::DragItem::Files(vec![sample.path.clone()]),
+        drag::DragItem::Files(vec![path.clone()]),
         drag::Image::Raw(ICON.to_vec()),
         move |result, _| {
             if let Some(tx) = tx.lock().ok().and_then(|mut tx| tx.take()) {
@@ -49,20 +59,24 @@ pub fn start(sample: Sample, window: &mut Window, cx: &mut Context<Browser>) {
             cx.notify();
             cx.spawn(async move |this, cx| {
                 let result = rx.await.ok();
-                this.update(cx, |this, cx| this.set_status(describe(&name, result), cx))
-                    .ok();
+                this.update(cx, |this, cx| {
+                    this.drag_finished(&name, describe(result), cx)
+                })
+                .ok();
             })
             .detach();
         }
         Err(err) => {
-            let status = format!("Não deu pra arrastar {name}: {err}");
-            cx.defer_in(window, move |this, _, cx| this.set_status(status, cx));
+            let outcome = Outcome::Failed(err.to_string());
+            cx.defer_in(window, move |this, _, cx| {
+                this.drag_finished(&name, outcome, cx)
+            });
         }
     }
 }
 
 #[cfg(target_os = "windows")]
-pub fn start(sample: Sample, window: &mut Window, cx: &mut Context<Browser>) {
+pub fn start(path: PathBuf, name: String, window: &mut Window, cx: &mut Context<Browser>) {
     use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
     use std::sync::{Arc, Mutex};
 
@@ -75,12 +89,13 @@ pub fn start(sample: Sample, window: &mut Window, cx: &mut Context<Browser>) {
         }
     }
 
-    let name = sample.name.to_string();
     let raw = match window.window_handle() {
         Ok(handle) => handle.as_raw(),
         Err(err) => {
-            let status = format!("Não deu pra arrastar {name}: {err}");
-            cx.defer_in(window, move |this, _, cx| this.set_status(status, cx));
+            let outcome = Outcome::Failed(err.to_string());
+            cx.defer_in(window, move |this, _, cx| {
+                this.drag_finished(&name, outcome, cx)
+            });
             return;
         }
     };
@@ -89,7 +104,7 @@ pub fn start(sample: Sample, window: &mut Window, cx: &mut Context<Browser>) {
         let seen = result.clone();
         let started = drag::start_drag(
             &Handle(raw),
-            drag::DragItem::Files(vec![sample.path.clone()]),
+            drag::DragItem::Files(vec![path.clone()]),
             drag::Image::Raw(ICON.to_vec()),
             move |dropped, _| {
                 if let Ok(mut seen) = seen.lock() {
@@ -98,22 +113,20 @@ pub fn start(sample: Sample, window: &mut Window, cx: &mut Context<Browser>) {
             },
             drag::Options::default(),
         );
-        let status = match started {
-            Ok(()) => describe(&name, result.lock().ok().and_then(|mut r| r.take())),
-            Err(err) => format!("Não deu pra arrastar {name}: {err}"),
+        let outcome = match started {
+            Ok(()) => describe(result.lock().ok().and_then(|mut r| r.take())),
+            Err(err) => Outcome::Failed(err.to_string()),
         };
-        this.update(cx, |this, cx| this.set_status(status, cx)).ok();
+        this.update(cx, |this, cx| this.drag_finished(&name, outcome, cx))
+            .ok();
     })
     .detach();
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub fn start(sample: Sample, window: &mut Window, cx: &mut Context<Browser>) {
-    let path = sample.path.display().to_string();
-    cx.write_to_clipboard(gpui::ClipboardItem::new_string(path));
-    let status = format!(
-        "Arrastar pra fora ainda não funciona no Linux. O caminho de {} foi copiado.",
-        sample.name
-    );
-    cx.defer_in(window, move |this, _, cx| this.set_status(status, cx));
+pub fn start(path: PathBuf, name: String, window: &mut Window, cx: &mut Context<Browser>) {
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.display().to_string()));
+    cx.defer_in(window, move |this, _, cx| {
+        this.drag_finished(&name, Outcome::Copied, cx)
+    });
 }

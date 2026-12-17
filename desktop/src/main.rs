@@ -1,113 +1,465 @@
 // No console window behind the app in Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-//! Phase 0 test of the Soundcrate window, built on GPUI.
+//! Soundcrate's window: the sample browser.
 //!
-//! It answers three questions before the real app is built:
-//! - does a GPUI window list a big sample folder smoothly;
-//! - does a click start the sound right away;
-//! - can a sample be dragged out of the window into Ableton Live and FL Studio.
-//!
-//! Run it with a folder: `soundcrate-desktop ~/Samples`, or pick one in the window.
+//! The library lives in SQLite (see `soundcrate_core::db`). The window keeps
+//! the rows it shows, reads them again in the background whenever the search,
+//! the filters or the library change, and leaves all slow work to [`engine`].
 
-mod audio;
 mod drag_out;
-mod scan;
+mod engine;
+mod i18n;
+mod player;
+mod text_input;
+mod view;
 
-use std::path::PathBuf;
-use std::time::Instant;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
-    PathPromptOptions, Pixels, Point, SharedString, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size, uniform_list,
+    App, AppContext, Bounds, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
+    MouseButton, MouseMoveEvent, PathPromptOptions, Pixels, Point, ScrollStrategy, SharedString,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, px,
+    size,
 };
 
-use audio::Audio;
-use scan::Sample;
+use soundcrate_core::audio::{self, PlanarAudio};
+use soundcrate_core::db::{Collection, Library, Query, Root, Row, Sort, Stats};
+use soundcrate_core::similar::VectorIndex;
+use soundcrate_core::stretch;
+use soundcrate_core::tags::Kind;
+
+use engine::{Engine, Event, ModelState};
+use i18n::{Lang, t};
+use player::Player;
+use text_input::{InputEvent, TextInput};
 
 /// How far the pointer moves with the button down before a click becomes a drag.
 const DRAG_START: f32 = 6.0;
+/// How many results "similar sounds" and "search by sound" show.
+const SIMILAR_RESULTS: usize = 300;
 
-const BG: u32 = 0x17171a;
-const PANEL: u32 = 0x202024;
-const ROW_HOVER: u32 = 0x2a2a30;
-const ROW_PLAYING: u32 = 0x3b2a63;
-const TEXT: u32 = 0xe8e8ec;
-const DIM: u32 = 0x8b8b94;
-const ACCENT: u32 = 0x7c3aed;
+actions!(
+    browser,
+    [
+        Up,
+        Down,
+        PlayPause,
+        ToggleFavorite,
+        FindSimilar,
+        FocusSearch,
+        Escape
+    ]
+);
+
+/// What the sidebar has selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    All,
+    Favorites,
+    Recent,
+    Duplicates,
+    Root(i64),
+    Collection(i64),
+}
+
+/// How the list is ranked.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mode {
+    /// By the sort order, filtered by the search text.
+    Normal,
+    /// By similarity to a sample in the library.
+    Similar { id: i64, name: String },
+    /// By similarity to a file dropped on the window.
+    File { name: String, vector: Vec<f32> },
+    /// By similarity to a phrase.
+    Phrase { text: String, vector: Vec<f32> },
+}
+
+/// A version of a sample prepared for dragging: in the project's key and
+/// tempo, a section, or both.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prepared {
+    pub id: i64,
+    pub path: PathBuf,
+}
 
 pub struct Browser {
-    folder: Option<PathBuf>,
-    files: Vec<Sample>,
-    status: SharedString,
-    scanning: bool,
-    /// The row under the pointer when the left button went down, and where.
-    press: Option<(usize, Point<Pixels>)>,
-    playing: Option<usize>,
-    audio: Audio,
+    pub lang: Lang,
+    pub lib: Library,
+    pub db_path: PathBuf,
+    pub engine: Option<Engine>,
+    pub roots: Vec<Root>,
+    pub collections: Vec<Collection>,
+    pub instruments: Vec<(String, i64)>,
+    pub genres: Vec<(String, i64)>,
+    pub place: Place,
+    pub query: Query,
+    pub mode: Mode,
+    pub rows: Vec<Row>,
+    pub scores: HashMap<i64, f32>,
+    pub loaded: bool,
+    generation: u64,
+    pub selected: Option<i64>,
+    pub playing: Option<i64>,
+    pub(crate) press: Option<(usize, Point<Pixels>)>,
+    pub search: Entity<TextInput>,
+    pub phrase_mode: bool,
+    pub more_filters: bool,
+    pub settings_open: bool,
+    pub bpm_input: Entity<TextInput>,
+    pub collection_input: Option<Entity<TextInput>>,
+    pub correcting: Option<&'static str>,
+    pub status: SharedString,
+    pub stats: Stats,
+    pub model: ModelState,
+    pub index: Arc<VectorIndex>,
+    pub player: Player,
+    pub match_project: bool,
+    pub project_bpm: Option<f32>,
+    pub project_key: Option<(u8, bool)>,
+    pub waveform: Option<(i64, Vec<(f32, f32)>)>,
+    pub wave_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The section picked on the waveform, as fractions of the length.
+    pub selection: Option<(f32, f32)>,
+    selecting: Option<f32>,
+    /// A file ready to be dragged out instead of the original.
+    pub prepared: Option<Prepared>,
+    handle_press: bool,
+    pub scroll: UniformListScrollHandle,
+    pub focus: FocusHandle,
+    pub scanning: Option<(i64, usize)>,
+    last_reload: Instant,
+    reload_pending: bool,
 }
 
 impl Browser {
-    fn new(folder: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
-        let mut this = Self {
-            folder: None,
-            files: Vec::new(),
-            status: "Escolha uma pasta de samples pra começar.".into(),
-            scanning: false,
-            press: None,
-            playing: None,
-            audio: Audio::default(),
-        };
-        if let Some(folder) = folder {
-            this.load_folder(folder, cx);
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let db_path = engine::library_path();
+        let lib = Library::open(&db_path)
+            .or_else(|_| Library::in_memory())
+            .expect("an in-memory library always opens");
+        let lang = lib
+            .setting("lang")
+            .ok()
+            .flatten()
+            .and_then(|c| Lang::from_code(&c))
+            .unwrap_or_else(Lang::system);
+        let project_bpm = lib
+            .setting("project_bpm")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse().ok());
+        let project_key = lib.setting("project_key").ok().flatten().and_then(|v| {
+            let (t, m) = v.split_once(':')?;
+            Some((t.parse().ok()?, m == "1"))
+        });
+        let match_project = lib.setting("match_project").ok().flatten().as_deref() == Some("1");
+
+        let search = cx.new(|cx| TextInput::new(t(lang, "search"), cx));
+        cx.subscribe(&search, |this: &mut Self, _, ev: &InputEvent, cx| {
+            this.search_event(ev, cx)
+        })
+        .detach();
+        let bpm_input = cx.new(|cx| TextInput::new("120", cx));
+        if let Some(b) = project_bpm {
+            bpm_input.update(cx, |i, cx| i.set_text(format!("{b}"), cx));
         }
+        cx.subscribe(&bpm_input, |this: &mut Self, _, ev: &InputEvent, cx| {
+            if let InputEvent::Changed(text) | InputEvent::Submitted(text) = ev {
+                this.set_project_bpm(text.trim().replace(',', ".").parse().ok(), cx);
+            }
+        })
+        .detach();
+
+        let engine = match Engine::start(db_path.clone()) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                eprintln!("background work didn't start: {e}");
+                None
+            }
+        };
+
+        let mut this = Self {
+            lang,
+            lib,
+            db_path,
+            engine,
+            roots: Vec::new(),
+            collections: Vec::new(),
+            instruments: Vec::new(),
+            genres: Vec::new(),
+            place: Place::All,
+            query: Query::default(),
+            mode: Mode::Normal,
+            rows: Vec::new(),
+            scores: HashMap::new(),
+            loaded: false,
+            generation: 0,
+            selected: None,
+            playing: None,
+            press: None,
+            search,
+            phrase_mode: false,
+            more_filters: false,
+            settings_open: false,
+            bpm_input,
+            collection_input: None,
+            correcting: None,
+            status: t(lang, "drag_hint").into(),
+            stats: Stats::default(),
+            model: ModelState::Missing,
+            index: Arc::new(VectorIndex::new(soundcrate_core::clap::DIM, vec![], vec![])),
+            player: Player::default(),
+            match_project,
+            project_bpm,
+            project_key,
+            waveform: None,
+            wave_bounds: Rc::new(Cell::new(None)),
+            selection: None,
+            selecting: None,
+            prepared: None,
+            handle_press: false,
+            scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+            scanning: None,
+            last_reload: Instant::now(),
+            reload_pending: false,
+        };
+        this.refresh_sidebar();
+        this.load_index(cx);
+        this.reload(cx);
+        window.focus(&this.focus, cx);
+
+        // Pick up what the background threads report, and redraw the
+        // playhead, a few times a second.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         this
     }
 
-    fn pick_folder(&mut self, cx: &mut Context<Self>) {
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Usar esta pasta".into()),
+    // ---- background events ------------------------------------------------
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        let mut reload = false;
+        let events: Vec<Event> = self
+            .engine
+            .as_ref()
+            .map(|e| e.try_events().collect())
+            .unwrap_or_default();
+        for ev in events {
+            changed = true;
+            match ev {
+                Event::Scanning { root, found } => self.scanning = Some((root, found)),
+                Event::Scanned { root, report } => {
+                    self.scanning = None;
+                    self.refresh_sidebar();
+                    let name = self
+                        .roots
+                        .iter()
+                        .find(|r| r.id == root)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_default();
+                    if report.offline {
+                        self.status = format!("{name}: {}", t(self.lang, "offline")).into();
+                    } else if report.added + report.moved + report.changed + report.gone > 0 {
+                        self.status = format!(
+                            "{name}: {} {} {}, {} {}",
+                            report.found,
+                            t(self.lang, "samples"),
+                            t(self.lang, "found"),
+                            report.added,
+                            t(self.lang, "new_files")
+                        )
+                        .into();
+                    }
+                    reload = true;
+                }
+                Event::LibraryChanged | Event::Classified { .. } => {
+                    self.refresh_sidebar();
+                    reload = true;
+                }
+                Event::Embedded(vecs) => {
+                    let index = Arc::make_mut(&mut self.index);
+                    for (id, v) in vecs {
+                        index.insert(id, &v);
+                    }
+                }
+                Event::Model(state) => self.model = state,
+                Event::TextVector { query, result } => match result {
+                    Ok(vector) => {
+                        self.mode = Mode::Phrase {
+                            text: query,
+                            vector,
+                        };
+                        self.status = SharedString::default();
+                        self.reload(cx);
+                    }
+                    Err(e) if e == "text_missing" => {
+                        self.status = t(self.lang, "text_missing").into()
+                    }
+                    Err(e) => self.status = e.into(),
+                },
+                Event::FileVector { path, result } => match result {
+                    Ok(vector) => {
+                        let name = file_label(&path);
+                        self.mode = Mode::File { name, vector };
+                        self.status = SharedString::default();
+                        self.reload(cx);
+                    }
+                    Err(_) => self.status = t(self.lang, "need_model").into(),
+                },
+                Event::Error(e) => self.status = e.into(),
+            }
+        }
+        if let Ok(s) = self.lib.stats()
+            && s != self.stats
+        {
+            self.stats = s;
+            changed = true;
+        }
+        // While analysis runs, reading the list again every moment would
+        // make it jump; every few seconds is enough.
+        if reload {
+            self.reload_pending = true;
+        }
+        if self.reload_pending && self.last_reload.elapsed() > Duration::from_secs(3) {
+            self.reload(cx);
+        }
+        if changed || self.player.is_playing() {
+            cx.notify();
+        }
+    }
+
+    pub fn refresh_sidebar(&mut self) {
+        self.roots = self.lib.roots().unwrap_or_default();
+        self.collections = self.lib.collections().unwrap_or_default();
+        self.instruments = self.lib.facet("instrument").unwrap_or_default();
+        self.genres = self.lib.facet("genre").unwrap_or_default();
+    }
+
+    fn load_index(&mut self, cx: &mut Context<Self>) {
+        let db = self.db_path.clone();
+        let task = cx.background_spawn(async move {
+            let lib = Library::open(&db).ok()?;
+            let (ids, data) = lib
+                .embeddings(engine::MODEL_ID, soundcrate_core::clap::DIM)
+                .ok()?;
+            Some(VectorIndex::new(soundcrate_core::clap::DIM, ids, data))
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(mut paths))) = answer.await
-                && let Some(folder) = paths.pop()
-            {
-                this.update(cx, |this, cx| this.load_folder(folder, cx))
-                    .ok();
+            if let Some(mut index) = task.await {
+                this.update(cx, |this, cx| {
+                    // Vectors that arrived meanwhile are kept.
+                    for id in this.index.ids.clone() {
+                        if index.get(id).is_none()
+                            && let Some(v) = this.index.get(id)
+                        {
+                            let v = v.to_vec();
+                            index.insert(id, &v);
+                        }
+                    }
+                    this.index = Arc::new(index);
+                    cx.notify();
+                })
+                .ok();
             }
         })
         .detach();
     }
 
-    fn load_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        // Absolute, because a dragged file has to be.
-        let folder = std::path::absolute(&folder).unwrap_or(folder);
-        self.status = format!("Lendo {}…", folder.display()).into();
-        self.folder = Some(folder.clone());
-        self.files.clear();
-        self.playing = None;
-        self.scanning = true;
-        cx.notify();
+    // ---- the list ---------------------------------------------------------
+
+    /// Reads the list again in the background, for the current place,
+    /// filters, search and mode.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reload_pending = false;
+        self.last_reload = Instant::now();
+        self.generation += 1;
+        let generation = self.generation;
+        let db = self.db_path.clone();
+        let mut q = self.query.clone();
+        let place = self.place;
+        match place {
+            Place::Favorites => q.favorites = true,
+            Place::Recent => {
+                q.sort = Sort::Recent;
+                q.limit = Some(500);
+            }
+            Place::Root(id) => q.root = Some(id),
+            Place::Collection(id) => q.collection = Some(id),
+            Place::All | Place::Duplicates => {}
+        }
+        let vector: Option<Vec<f32>> = match &self.mode {
+            Mode::Normal => None,
+            Mode::Similar { id, .. } => self.index.get(*id).map(<[f32]>::to_vec),
+            Mode::File { vector, .. } | Mode::Phrase { vector, .. } => Some(vector.clone()),
+        };
+        if vector.is_some() {
+            // Ranking replaces the text search and the sort order.
+            q.text.clear();
+            q.limit = None;
+        }
+        let exclude = match &self.mode {
+            Mode::Similar { id, .. } => Some(*id),
+            _ => None,
+        };
+        let index = self.index.clone();
         let task = cx.background_spawn(async move {
-            let started = Instant::now();
-            let files = scan::audio_files(&folder);
-            (files, started.elapsed())
+            let lib = Library::open(&db)?;
+            if place == Place::Duplicates {
+                let groups = lib.exact_duplicates()?;
+                let ids: Vec<i64> = groups.into_iter().flatten().collect();
+                return Ok::<_, anyhow::Error>((lib.rows(&ids)?, HashMap::new()));
+            }
+            let rows = lib.query(&q)?;
+            let Some(v) = vector else {
+                return Ok((rows, HashMap::new()));
+            };
+            let by_id: HashMap<i64, Row> = rows.into_iter().map(|r| (r.id, r)).collect();
+            let mut out = Vec::new();
+            let mut scores = HashMap::new();
+            // Ask for more than shown, since filters may drop some.
+            for (id, s) in index.nearest(&v, SIMILAR_RESULTS * 4, exclude) {
+                if let Some(r) = by_id.get(&id) {
+                    out.push(r.clone());
+                    scores.insert(id, s);
+                    if out.len() >= SIMILAR_RESULTS {
+                        break;
+                    }
+                }
+            }
+            Ok((out, scores))
         });
         cx.spawn(async move |this, cx| {
-            let (files, took) = task.await;
+            let result = task.await;
             this.update(cx, |this, cx| {
-                this.status = format!(
-                    "{} samples encontrados em {} ms. Clique pra ouvir, arraste pra DAW.",
-                    files.len(),
-                    took.as_millis()
-                )
-                .into();
-                this.files = files;
-                this.scanning = false;
+                if this.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok((rows, scores)) => {
+                        this.rows = rows;
+                        this.scores = scores;
+                        this.loaded = true;
+                    }
+                    Err(e) => this.status = e.to_string().into(),
+                }
                 cx.notify();
             })
             .ok();
@@ -115,35 +467,309 @@ impl Browser {
         .detach();
     }
 
-    fn pressed(&mut self, ix: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        self.press = Some((ix, event.position));
-        self.play(ix, cx);
+    pub fn row_index(&self, id: i64) -> Option<usize> {
+        self.rows.iter().position(|r| r.id == id)
     }
 
-    fn play(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(sample) = self.files.get(ix) else {
-            return;
-        };
-        let started = Instant::now();
-        self.status = match self.audio.play(&sample.path) {
-            Ok(()) => {
-                self.playing = Some(ix);
-                format!(
-                    "Tocando {} (pronto em {:.1} ms)",
-                    sample.name,
-                    started.elapsed().as_secs_f64() * 1000.0
-                )
+    pub fn selected_row(&self) -> Option<&Row> {
+        self.selected
+            .and_then(|id| self.rows.iter().find(|r| r.id == id))
+    }
+
+    fn search_event(&mut self, ev: &InputEvent, cx: &mut Context<Self>) {
+        match ev {
+            InputEvent::Changed(text) => {
+                if !self.phrase_mode {
+                    self.query.text = text.to_string();
+                    self.mode = Mode::Normal;
+                    self.reload(cx);
+                }
             }
-            Err(err) => {
-                self.playing = None;
-                format!("Não consegui tocar {}: {err}", sample.name)
+            InputEvent::Submitted(text) => {
+                if self.phrase_mode
+                    && !text.trim().is_empty()
+                    && let Some(e) = &self.engine
+                {
+                    self.status = format!("{}…", t(self.lang, "by_sound")).into();
+                    e.embed_text(text.trim().to_string());
+                    cx.notify();
+                }
+            }
+            InputEvent::Cancelled => {
+                self.search.update(cx, |i, cx| i.set_text("", cx));
+                self.query.text.clear();
+                self.mode = Mode::Normal;
+                self.reload(cx);
             }
         }
-        .into();
+    }
+
+    pub fn toggle_phrase_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.phrase_mode = !self.phrase_mode;
+        let placeholder = t(
+            self.lang,
+            if self.phrase_mode {
+                "search_sound"
+            } else {
+                "search"
+            },
+        );
+        self.search.update(cx, |i, cx| {
+            i.set_placeholder(placeholder, cx);
+            i.set_text("", cx);
+        });
+        self.query.text.clear();
+        self.mode = Mode::Normal;
+        window.focus(&self.search.read(cx).focus_handle(cx), cx);
+        self.reload(cx);
+    }
+
+    pub fn set_place(&mut self, place: Place, cx: &mut Context<Self>) {
+        self.place = place;
+        self.mode = Mode::Normal;
+        self.settings_open = false;
+        self.reload(cx);
+    }
+
+    pub fn update_query(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Query)) {
+        f(&mut self.query);
+        self.reload(cx);
+    }
+
+    pub fn clear_filters(&mut self, cx: &mut Context<Self>) {
+        let text = std::mem::take(&mut self.query.text);
+        let sort = self.query.sort;
+        self.query = Query {
+            text,
+            sort,
+            ..Default::default()
+        };
+        self.reload(cx);
+    }
+
+    pub fn exit_mode(&mut self, cx: &mut Context<Self>) {
+        self.mode = Mode::Normal;
+        self.reload(cx);
+    }
+
+    // ---- playing and selecting --------------------------------------------
+
+    pub fn select(&mut self, id: i64, play: bool, cx: &mut Context<Self>) {
+        if self.selected != Some(id) {
+            self.selection = None;
+            self.correcting = None;
+        }
+        self.selected = Some(id);
+        self.waveform = self.lib.waveform(id).ok().flatten().map(|w| (id, w));
+        if let Some(ix) = self.row_index(id) {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+        if play {
+            self.play(id, cx);
+        }
         cx.notify();
     }
 
-    fn mouse_moved(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn play(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.iter().find(|r| r.id == id).cloned() else {
+            return;
+        };
+        let adjust = self.adjustment(&row);
+        let section = self.selection.filter(|_| self.selected == Some(id));
+        if adjust.is_none() && section.is_none() {
+            self.prepared = None;
+            match self.player.play_file(&row.path, row.duration) {
+                Ok(()) => {
+                    self.playing = Some(id);
+                    self.status = format!("{} {}", t(self.lang, "playing"), row.name).into();
+                }
+                Err(e) => {
+                    self.playing = None;
+                    self.status = format!("{} {}: {e}", t(self.lang, "cant_play"), row.name).into();
+                }
+            }
+            cx.notify();
+            return;
+        }
+        // A version in the project's key and tempo, or a section: made in
+        // the background (a few tens of ms), then played and kept as a file
+        // to drag.
+        let (semis, ratio) = adjust.unwrap_or((0.0, 1.0));
+        let path = row.path.clone();
+        let out = prepared_path(
+            &row,
+            adjust.is_some().then(|| self.project_label()),
+            section.is_some(),
+        );
+        let task = cx.background_spawn(async move {
+            let mut audio: PlanarAudio = audio::decode_planar(&path)?;
+            if let Some((a, b)) = section {
+                let len = audio.channels.first().map_or(0, Vec::len) as f64
+                    / f64::from(audio.sample_rate);
+                audio = stretch::slice(&audio, f64::from(a) * len, f64::from(b) * len);
+            }
+            if semis != 0.0 || (ratio - 1.0).abs() > 0.001 {
+                audio = stretch::adjust(&audio, semis, ratio);
+            }
+            if let Some(dir) = out.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            stretch::write_wav(&out, &audio)?;
+            Ok::<_, anyhow::Error>((audio, out))
+        });
+        self.player.stop();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                let lang = this.lang;
+                match result {
+                    Ok((audio, out)) => {
+                        this.prepared = Some(Prepared { id, path: out });
+                        match this.player.play_buffer(&audio) {
+                            Ok(()) => {
+                                this.playing = Some(id);
+                                this.status = format!("{} {}", t(lang, "playing"), row.name).into();
+                            }
+                            Err(e) => {
+                                this.status =
+                                    format!("{} {}: {e}", t(lang, "cant_play"), row.name).into()
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        this.status = format!("{} {}: {e}", t(lang, "cant_play"), row.name).into()
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Semitones and speed that bring a sample to the project's key and
+    /// tempo, when "play in the project" is on and there is something to change.
+    pub fn adjustment(&self, row: &Row) -> Option<(f32, f32)> {
+        if !self.match_project {
+            return None;
+        }
+        let mut semis = 0;
+        if let Some((pt, pm)) = self.project_key {
+            // A melodic loop moves its key; a one shot with a clear note
+            // (808, bass) moves that note to the project's root.
+            if let Some((st, sm)) = row.key {
+                let from = if sm == pm {
+                    st
+                } else {
+                    soundcrate_core::db::relative_key(st, sm).0
+                };
+                semis = stretch::semitones_between(from, pt);
+            } else if let Some(note) = row.root_note
+                && row.kind == Some(Kind::OneShot)
+            {
+                semis = stretch::semitones_between(note % 12, pt);
+            }
+        }
+        let mut ratio = 1.0;
+        if let (Some(p), Some(b), Some(Kind::Loop)) = (self.project_bpm, row.bpm, row.kind)
+            && b > 0.0
+        {
+            // 70 and 140 BPM loops both fit a 140 project; take the closest.
+            ratio = [p / b, p / (2.0 * b), 2.0 * p / b]
+                .into_iter()
+                .min_by(|x, y| x.ln().abs().total_cmp(&y.ln().abs()))
+                .unwrap_or(1.0)
+                .clamp(0.5, 2.0);
+        }
+        (semis != 0 || (ratio - 1.0).abs() > 0.001).then_some((semis as f32, ratio))
+    }
+
+    pub fn project_label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(b) = self.project_bpm {
+            parts.push(format!("{b} BPM"));
+        }
+        if let Some((tonic, minor)) = self.project_key {
+            parts.push(key_label(tonic, minor));
+        }
+        parts.join(" ")
+    }
+
+    pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if self.player.is_playing() {
+            self.player.stop();
+            self.playing = None;
+            cx.notify();
+        } else if let Some(id) = self.selected {
+            self.play(id, cx);
+        }
+    }
+
+    pub fn toggle_favorite(&mut self, id: i64, cx: &mut Context<Self>) {
+        let on = !self
+            .rows
+            .iter()
+            .find(|r| r.id == id)
+            .is_some_and(|r| r.favorite);
+        if self.lib.set_favorite(id, on).is_ok() {
+            if let Some(r) = self.rows.iter_mut().find(|r| r.id == id) {
+                r.favorite = on;
+            }
+            if self.place == Place::Favorites {
+                self.reload(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn find_similar(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.index.get(id).is_none() {
+            self.status = if self.model == ModelState::Ready {
+                t(self.lang, "not_heard_yet")
+            } else {
+                t(self.lang, "need_model")
+            }
+            .into();
+            cx.notify();
+            return;
+        }
+        let name = self
+            .rows
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.name.clone())
+            .unwrap_or_default();
+        self.mode = Mode::Similar { id, name };
+        self.reload(cx);
+    }
+
+    pub fn row_pressed(&mut self, ix: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.press = Some((ix, position));
+        if let Some(id) = self.rows.get(ix).map(|r| r.id) {
+            self.select(id, true, cx);
+        }
+    }
+
+    pub(crate) fn mouse_moved(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button == Some(MouseButton::Left) && self.handle_moved(window, cx) {
+            return;
+        }
+        if let Some(start) = self.selecting {
+            if event.pressed_button == Some(MouseButton::Left) {
+                if let Some(f) = self.wave_fraction(event.position) {
+                    self.selection = Some((start.min(f), start.max(f)));
+                    cx.notify();
+                }
+            } else {
+                self.selecting = None;
+            }
+            return;
+        }
         let Some((ix, start)) = self.press else {
             return;
         };
@@ -157,174 +783,510 @@ impl Browser {
             return;
         }
         self.press = None;
-        let Some(sample) = self.files.get(ix).cloned() else {
+        let Some(row) = self.rows.get(ix).cloned() else {
             return;
         };
-        drag_out::start(sample, window, cx);
+        // Rows drag the original file. The detail panel's handle drags the
+        // prepared version.
+        drag_out::start(row.path.clone(), row.name.clone(), window, cx);
     }
 
-    pub fn set_status(&mut self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.status = status.into();
+    /// Starts dragging the prepared version (project key and tempo, or a
+    /// section), from the detail panel's handle.
+    pub fn handle_pressed(&mut self, cx: &mut Context<Self>) {
+        self.press = None;
+        self.handle_press = true;
         cx.notify();
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let folder: SharedString = match &self.folder {
-            Some(folder) => folder.display().to_string().into(),
-            None => "Nenhuma pasta escolhida".into(),
+    fn handle_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.handle_press {
+            return false;
+        }
+        self.handle_press = false;
+        if let Some(p) = self.prepared.clone() {
+            let name = file_label(&p.path);
+            drag_out::start(p.path, name, window, cx);
+        }
+        true
+    }
+
+    pub fn drag_finished(
+        &mut self,
+        name: &str,
+        outcome: drag_out::Outcome,
+        cx: &mut Context<Self>,
+    ) {
+        use drag_out::Outcome::*;
+        self.status = match outcome {
+            Dropped => format!("{name} {}", t(self.lang, "dropped")),
+            Cancelled => t(self.lang, "drag_cancelled").to_string(),
+            Unknown => name.to_string(),
+            Failed(e) => format!("{} {name}: {e}", t(self.lang, "cant_drag")),
+            Copied => t(self.lang, "linux_drag").to_string(),
+        }
+        .into();
+        cx.notify();
+    }
+
+    // ---- waveform section ---------------------------------------------------
+
+    fn wave_fraction(&self, p: Point<Pixels>) -> Option<f32> {
+        let b = self.wave_bounds.get()?;
+        let w = f32::from(b.size.width);
+        if w <= 0.0 {
+            return None;
+        }
+        Some((f32::from(p.x - b.origin.x) / w).clamp(0.0, 1.0))
+    }
+
+    pub fn wave_down(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(f) = self.wave_fraction(p) {
+            self.selecting = Some(f);
+            self.selection = None;
+            cx.notify();
+        }
+    }
+
+    pub fn wave_up(&mut self, cx: &mut Context<Self>) {
+        self.handle_press = false;
+        if self.selecting.take().is_some() {
+            // A click without a drag clears the section.
+            if self.selection.is_some_and(|(a, b)| b - a < 0.01) {
+                self.selection = None;
+            }
+            if let Some(id) = self.selected {
+                self.play(id, cx);
+            }
+        }
+    }
+
+    // ---- labels, collections, settings -------------------------------------
+
+    fn refresh_row(&mut self, id: i64) {
+        if let (Some(fresh), Some(slot)) = (
+            self.lib.row(id).ok().flatten(),
+            self.rows.iter_mut().find(|r| r.id == id),
+        ) {
+            *slot = fresh;
+        }
+    }
+
+    pub fn correct(
+        &mut self,
+        id: i64,
+        field: &'static str,
+        value: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let r = match field {
+            "instrument" => self.lib.set_user_instrument(id, value),
+            _ => self.lib.set_user_genre(id, value),
         };
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .bg(rgb(PANEL))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT))
-                    .child("Soundcrate"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .text_color(rgb(DIM))
-                    .child(folder),
-            )
-            .child(
-                div()
-                    .id("pick-folder")
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(ACCENT))
-                    .text_color(rgb(0xffffff))
-                    .cursor_pointer()
-                    .hover(|style| style.opacity(0.85))
-                    .child("Escolher pasta")
-                    .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))),
-            )
+        if let Err(e) = r {
+            self.status = e.to_string().into();
+        }
+        self.correcting = None;
+        if let Some(e) = &self.engine {
+            e.classify();
+        }
+        self.refresh_sidebar();
+        self.refresh_row(id);
+        cx.notify();
     }
 
-    fn list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.files.len();
-        uniform_list(
-            "samples",
-            count,
-            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                range
-                    .map(|ix| {
-                        let sample = &this.files[ix];
-                        let playing = this.playing == Some(ix);
-                        div()
-                            .id(ix)
-                            .w_full()
-                            .h(px(30.0))
-                            .px_4()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .cursor_pointer()
-                            .when(playing, |row| row.bg(rgb(ROW_PLAYING)))
-                            .when(!playing, |row| row.hover(|style| style.bg(rgb(ROW_HOVER))))
-                            .child(
-                                div()
-                                    .w(px(46.0))
-                                    .text_xs()
-                                    .text_color(rgb(DIM))
-                                    .child(sample.kind.clone()),
-                            )
-                            .child(div().text_color(rgb(TEXT)).child(sample.name.clone()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .text_xs()
-                                    .text_color(rgb(DIM))
-                                    .child(sample.folder.clone()),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                    this.pressed(ix, event, cx)
-                                }),
-                            )
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .flex_1()
+    pub fn set_kind(&mut self, id: i64, kind: Kind, cx: &mut Context<Self>) {
+        let _ = self.lib.set_user_kind(id, kind);
+        self.refresh_row(id);
+        cx.notify();
     }
 
-    fn empty(&self) -> impl IntoElement {
-        let text = if self.scanning {
-            "Procurando arquivos de áudio…"
-        } else if self.folder.is_some() {
-            "Nenhum arquivo de áudio nessa pasta."
+    pub fn toggle_in_collection(&mut self, collection: i64, id: i64, cx: &mut Context<Self>) {
+        let inside = self
+            .lib
+            .collections_of(id)
+            .unwrap_or_default()
+            .contains(&collection);
+        let _ = if inside {
+            self.lib.remove_from_collection(collection, id)
         } else {
-            "Escolha a pasta onde ficam seus samples."
+            self.lib.add_to_collection(collection, id)
         };
-        div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(rgb(DIM))
-            .child(text)
+        self.refresh_sidebar();
+        if self.place == Place::Collection(collection) {
+            self.reload(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn start_new_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| TextInput::new(t(self.lang, "collection_name"), cx));
+        cx.subscribe(&input, |this: &mut Self, _, ev: &InputEvent, cx| match ev {
+            InputEvent::Submitted(name) if !name.trim().is_empty() => {
+                if let Ok(id) = this.lib.create_collection(name.trim())
+                    && let Some(sel) = this.selected
+                {
+                    let _ = this.lib.add_to_collection(id, sel);
+                }
+                this.collection_input = None;
+                this.refresh_sidebar();
+                cx.notify();
+            }
+            InputEvent::Cancelled | InputEvent::Submitted(_) => {
+                this.collection_input = None;
+                cx.notify();
+            }
+            InputEvent::Changed(_) => {}
+        })
+        .detach();
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        self.collection_input = Some(input);
+        cx.notify();
+    }
+
+    pub fn delete_collection(&mut self, id: i64, cx: &mut Context<Self>) {
+        let _ = self.lib.delete_collection(id);
+        if self.place == Place::Collection(id) {
+            self.place = Place::All;
+            self.reload(cx);
+        }
+        self.refresh_sidebar();
+        cx.notify();
+    }
+
+    pub fn add_folder(&mut self, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some(t(self.lang, "add_folder").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = answer.await {
+                this.update(cx, |this, cx| {
+                    for p in paths {
+                        this.add_root(&p, cx);
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    pub fn add_root(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match self.lib.add_root(path) {
+            Ok(id) => {
+                self.status = format!("{} {}…", t(self.lang, "scanning"), path.display()).into();
+                if let Some(e) = &self.engine {
+                    e.scan(id);
+                }
+                self.refresh_sidebar();
+            }
+            Err(e) => self.status = e.to_string().into(),
+        }
+        cx.notify();
+    }
+
+    pub fn remove_root(&mut self, id: i64, cx: &mut Context<Self>) {
+        let _ = self.lib.remove_root(id);
+        if self.place == Place::Root(id) {
+            self.place = Place::All;
+        }
+        self.refresh_sidebar();
+        self.reload(cx);
+    }
+
+    pub fn choose_models(&mut self, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(t(self.lang, "choose_models").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = answer.await
+                && let Some(dir) = paths.pop()
+            {
+                this.update(cx, |this, cx| {
+                    let _ = this.lib.set_setting("models_dir", &dir.to_string_lossy());
+                    if let Some(e) = &this.engine {
+                        e.reload_model();
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    pub fn models_dir(&self) -> PathBuf {
+        engine::models_dir(&self.lib)
+    }
+
+    pub fn set_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
+        self.lang = lang;
+        let _ = self.lib.set_setting("lang", lang.code());
+        let placeholder = t(
+            lang,
+            if self.phrase_mode {
+                "search_sound"
+            } else {
+                "search"
+            },
+        );
+        self.search
+            .update(cx, |i, cx| i.set_placeholder(placeholder, cx));
+        cx.notify();
+    }
+
+    pub fn set_project_bpm(&mut self, bpm: Option<f32>, cx: &mut Context<Self>) {
+        let bpm = bpm.filter(|b| (20.0..=400.0).contains(b));
+        self.project_bpm = bpm;
+        let _ = self.lib.set_setting(
+            "project_bpm",
+            &bpm.map(|b| b.to_string()).unwrap_or_default(),
+        );
+        self.prepared = None;
+        cx.notify();
+    }
+
+    pub fn set_project_key(&mut self, key: Option<(u8, bool)>, cx: &mut Context<Self>) {
+        self.project_key = key;
+        let v = key
+            .map(|(t, m)| format!("{t}:{}", u8::from(m)))
+            .unwrap_or_default();
+        let _ = self.lib.set_setting("project_key", &v);
+        self.prepared = None;
+        cx.notify();
+    }
+
+    pub fn toggle_match_project(&mut self, cx: &mut Context<Self>) {
+        self.match_project = !self.match_project;
+        let _ = self
+            .lib
+            .set_setting("match_project", if self.match_project { "1" } else { "0" });
+        self.prepared = None;
+        if self.match_project && self.project_bpm.is_none() && self.project_key.is_none() {
+            // Nothing to match yet: show where the project's BPM and key go.
+            self.settings_open = true;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        if let Some(e) = &self.engine {
+            e.set_paused(!e.paused());
+        }
+        cx.notify();
+    }
+
+    pub fn paused(&self) -> bool {
+        self.engine.as_ref().is_some_and(Engine::paused)
+    }
+
+    pub fn purge_missing(&mut self, cx: &mut Context<Self>) {
+        let _ = self.lib.purge_missing();
+        self.refresh_sidebar();
+        self.reload(cx);
+    }
+
+    pub fn dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        for p in paths.paths() {
+            if p.is_dir() {
+                self.add_root(p, cx);
+            } else if soundcrate_core::scan::is_audio(p) {
+                if self.model == ModelState::Ready
+                    && let Some(e) = &self.engine
+                {
+                    e.embed_file(p.clone());
+                } else {
+                    self.status = t(self.lang, "need_model").into();
+                }
+                break;
+            }
+        }
+        cx.notify();
+    }
+
+    // ---- keyboard -----------------------------------------------------------
+
+    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let ix = self
+            .selected
+            .and_then(|id| self.row_index(id))
+            .map_or(0, |i| {
+                (i as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize
+            });
+        let id = self.rows[ix].id;
+        self.select(id, true, cx);
+    }
+
+    pub(crate) fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        self.step(-1, cx);
+    }
+
+    pub(crate) fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        self.step(1, cx);
+    }
+
+    pub(crate) fn play_pause(&mut self, _: &PlayPause, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_play(cx);
+    }
+
+    pub(crate) fn favorite_action(
+        &mut self,
+        _: &ToggleFavorite,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.selected {
+            self.toggle_favorite(id, cx);
+        }
+    }
+
+    pub(crate) fn similar_action(
+        &mut self,
+        _: &FindSimilar,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.selected {
+            self.find_similar(id, cx);
+        }
+    }
+
+    pub(crate) fn focus_search(
+        &mut self,
+        _: &FocusSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.search.read(cx).focus_handle(cx), cx);
+    }
+
+    pub(crate) fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.settings_open = false;
+        } else if self.correcting.is_some() {
+            self.correcting = None;
+        } else if !matches!(self.mode, Mode::Normal) {
+            self.exit_mode(cx);
+        }
+        cx.notify();
     }
 }
 
-impl Render for Browser {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = if self.files.is_empty() {
-            self.empty().into_any_element()
-        } else {
-            self.list(cx).into_any_element()
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
-            .text_sm()
-            .on_mouse_move(cx.listener(Self::mouse_moved))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.press = None),
-            )
-            .child(self.header(cx))
-            .child(body)
-            .child(
-                div()
-                    .px_4()
-                    .py_2()
-                    .bg(rgb(PANEL))
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(self.status.clone()),
-            )
+const NOTE_NAMES: [&str; 12] = [
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+];
+
+/// "Am", "F#".
+pub fn key_label(tonic: u8, minor: bool) -> String {
+    format!(
+        "{}{}",
+        NOTE_NAMES[tonic as usize % 12],
+        if minor { "m" } else { "" }
+    )
+}
+
+pub fn note_label(tonic: u8) -> &'static str {
+    NOTE_NAMES[tonic as usize % 12]
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Where a prepared version is written: a temporary folder, with a name that
+/// says what changed, since the DAW shows that name.
+fn prepared_path(row: &Row, project: Option<String>, section: bool) -> PathBuf {
+    let mut name = row.name.clone();
+    if let Some(p) = project.filter(|p| !p.is_empty()) {
+        name.push_str(&format!(" ({p})"));
     }
+    if section {
+        name.push_str(" (cut)");
+    }
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    std::env::temp_dir()
+        .join("Soundcrate")
+        .join(format!("{name}.wav"))
+}
+
+fn bind_keys(cx: &mut App) {
+    text_input::bind_keys(cx);
+    let list = Some("Browser");
+    let not_typing = Some("Browser && !TextInput");
+    cx.bind_keys([
+        KeyBinding::new("up", Up, list),
+        KeyBinding::new("down", Down, list),
+        KeyBinding::new("space", PlayPause, not_typing),
+        KeyBinding::new("f", ToggleFavorite, not_typing),
+        KeyBinding::new("s", FindSimilar, not_typing),
+        KeyBinding::new("escape", Escape, not_typing),
+    ]);
+    let search = KeyBinding::load(
+        "secondary-f",
+        Box::new(FocusSearch),
+        Some(Rc::new(
+            gpui::KeyBindingContextPredicate::parse("Browser").expect("valid context"),
+        )),
+        false,
+        None,
+        cx,
+    )
+    .expect("valid keystroke");
+    cx.bind_keys([search]);
 }
 
 fn main() {
-    let folder = std::env::args_os().nth(1).map(PathBuf::from);
+    // `soundcrate-desktop --smoke-test` opens the window and quits, for CI.
+    let smoke = std::env::args().any(|a| a == "--smoke-test");
+    // Any folder given on the command line is added to the library.
+    let folders: Vec<PathBuf> = std::env::args()
+        .skip(1)
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .collect();
     gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(900.0), px(640.0)), cx);
+        bind_keys(cx);
+        let bounds = Bounds::centered(None, size(px(1240.0), px(800.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Soundcrate (fase 0)".into()),
+                title: Some("Soundcrate".into()),
                 ..Default::default()
             }),
-            window_min_size: Some(size(px(520.0), px(360.0))),
+            window_min_size: Some(size(px(760.0), px(480.0))),
             app_id: Some("soundcrate".into()),
             ..Default::default()
         };
-        cx.open_window(options, move |_, cx| cx.new(|cx| Browser::new(folder, cx)))
-            .detach();
+        cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                let mut browser = Browser::new(window, cx);
+                for folder in &folders {
+                    browser.add_root(folder, cx);
+                }
+                browser
+            })
+        })
+        .detach();
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -332,5 +1294,12 @@ fn main() {
         })
         .detach();
         cx.activate(true);
+        if smoke {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_secs(8)).await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        }
     });
 }

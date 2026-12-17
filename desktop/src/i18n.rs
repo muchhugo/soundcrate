@@ -1,0 +1,529 @@
+//! The app's words in Portuguese, English and Spanish.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Lang {
+    #[default]
+    Pt,
+    En,
+    Es,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 3] = [Lang::Pt, Lang::En, Lang::Es];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Pt => "pt",
+            Lang::En => "en",
+            Lang::Es => "es",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        let code = code.to_ascii_lowercase();
+        if code.starts_with("pt") {
+            Some(Lang::Pt)
+        } else if code.starts_with("es") {
+            Some(Lang::Es)
+        } else if code.starts_with("en") {
+            Some(Lang::En)
+        } else {
+            None
+        }
+    }
+
+    /// The language the computer is set to, or English.
+    pub fn system() -> Self {
+        sys_locale::get_locale()
+            .and_then(|l| Lang::from_code(&l))
+            .unwrap_or(Lang::En)
+    }
+
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Lang::Pt => "Português",
+            Lang::En => "English",
+            Lang::Es => "Español",
+        }
+    }
+}
+
+/// (key, Portuguese, English, Spanish)
+const STRINGS: &[(&str, &str, &str, &str)] = &[
+    ("library", "Biblioteca", "Library", "Biblioteca"),
+    (
+        "all_samples",
+        "Todos os samples",
+        "All samples",
+        "Todos los samples",
+    ),
+    ("favorites", "Favoritos", "Favorites", "Favoritos"),
+    (
+        "recent",
+        "Adicionados agora",
+        "Recently added",
+        "Añadidos recientemente",
+    ),
+    ("duplicates", "Duplicados", "Duplicates", "Duplicados"),
+    ("folders", "Pastas", "Folders", "Carpetas"),
+    (
+        "add_folder",
+        "Adicionar pasta",
+        "Add folder",
+        "Añadir carpeta",
+    ),
+    ("collections", "Coleções", "Collections", "Colecciones"),
+    (
+        "new_collection",
+        "Nova coleção",
+        "New collection",
+        "Nueva colección",
+    ),
+    (
+        "collection_name",
+        "Nome da coleção",
+        "Collection name",
+        "Nombre de la colección",
+    ),
+    (
+        "search",
+        "Buscar por nome, pasta, instrumento…",
+        "Search name, folder, instrument…",
+        "Buscar por nombre, carpeta, instrumento…",
+    ),
+    (
+        "search_sound",
+        "Descreva o som: kick escuro e seco…",
+        "Describe the sound: dark dry kick…",
+        "Describe el sonido: kick oscuro y seco…",
+    ),
+    (
+        "by_sound",
+        "Buscar pelo som",
+        "Search by sound",
+        "Buscar por sonido",
+    ),
+    ("all", "Todos", "All", "Todos"),
+    ("loops", "Loops", "Loops", "Loops"),
+    ("one_shots", "One shots", "One shots", "One shots"),
+    ("instrument", "Instrumento", "Instrument", "Instrumento"),
+    ("genre", "Gênero", "Genre", "Género"),
+    ("key", "Tom", "Key", "Tonalidad"),
+    (
+        "compatible",
+        "Tons compatíveis",
+        "Compatible keys",
+        "Tonos compatibles",
+    ),
+    ("minor", "menor", "minor", "menor"),
+    ("major", "maior", "major", "mayor"),
+    ("any", "Qualquer", "Any", "Cualquiera"),
+    (
+        "more_filters",
+        "Mais filtros",
+        "More filters",
+        "Más filtros",
+    ),
+    (
+        "clear_filters",
+        "Limpar filtros",
+        "Clear filters",
+        "Borrar filtros",
+    ),
+    ("sort", "Ordem", "Sort", "Orden"),
+    ("sort_folder", "Pasta", "Folder", "Carpeta"),
+    ("sort_name", "Nome", "Name", "Nombre"),
+    ("sort_bpm", "BPM", "BPM", "BPM"),
+    ("sort_key", "Tom", "Key", "Tono"),
+    ("sort_duration", "Duração", "Length", "Duración"),
+    ("sort_recent", "Recentes", "Recent", "Recientes"),
+    ("col_name", "Nome", "Name", "Nombre"),
+    ("col_type", "Tipo", "Type", "Tipo"),
+    ("col_len", "Duração", "Length", "Duración"),
+    ("col_bpm_key", "BPM e tom", "BPM and key", "BPM y tono"),
+    ("loop", "Loop", "Loop", "Loop"),
+    ("oneshot", "One shot", "One shot", "One shot"),
+    (
+        "similar",
+        "Sons parecidos",
+        "Similar sounds",
+        "Sonidos parecidos",
+    ),
+    ("similar_to", "Parecidos com", "Similar to", "Parecidos a"),
+    ("sound_like", "Soa como", "Sounds like", "Suena como"),
+    ("close", "Fechar", "Close", "Cerrar"),
+    ("favorite", "Favoritar", "Favorite", "Favorito"),
+    (
+        "unfavorite",
+        "Tirar dos favoritos",
+        "Remove favorite",
+        "Quitar de favoritos",
+    ),
+    (
+        "show_in_folder",
+        "Mostrar na pasta",
+        "Show in folder",
+        "Mostrar en carpeta",
+    ),
+    ("fix", "Corrigir", "Fix", "Corregir"),
+    (
+        "reset",
+        "Voltar ao automático",
+        "Back to automatic",
+        "Volver a automático",
+    ),
+    ("src_name", "pelo nome", "from name", "por el nombre"),
+    ("src_user", "você", "you", "tú"),
+    ("src_ai", "IA", "AI", "IA"),
+    ("src_dsp", "pela análise", "from audio", "por el análisis"),
+    ("unknown", "?", "?", "?"),
+    ("settings", "Ajustes", "Settings", "Ajustes"),
+    ("language", "Idioma", "Language", "Idioma"),
+    ("project", "Projeto", "Project", "Proyecto"),
+    (
+        "project_bpm",
+        "BPM do projeto",
+        "Project BPM",
+        "BPM del proyecto",
+    ),
+    (
+        "project_key",
+        "Tom do projeto",
+        "Project key",
+        "Tono del proyecto",
+    ),
+    (
+        "match_project",
+        "Tocar no tom e BPM do projeto",
+        "Play in project key and BPM",
+        "Tocar en tono y BPM del proyecto",
+    ),
+    ("match_short", "No projeto", "In project", "En proyecto"),
+    (
+        "models",
+        "Modelo de IA (sons parecidos)",
+        "AI model (similar sounds)",
+        "Modelo de IA (sonidos parecidos)",
+    ),
+    (
+        "models_missing",
+        "Modelo não encontrado. Escolha a pasta com clap_audio.onnx.",
+        "Model not found. Choose the folder with clap_audio.onnx.",
+        "Modelo no encontrado. Elige la carpeta con clap_audio.onnx.",
+    ),
+    (
+        "models_loading",
+        "Carregando o modelo…",
+        "Loading the model…",
+        "Cargando el modelo…",
+    ),
+    (
+        "models_ready",
+        "Modelo pronto",
+        "Model ready",
+        "Modelo listo",
+    ),
+    (
+        "models_failed",
+        "O modelo não abriu",
+        "The model didn't open",
+        "El modelo no abrió",
+    ),
+    (
+        "choose_models",
+        "Escolher pasta do modelo",
+        "Choose model folder",
+        "Elegir carpeta del modelo",
+    ),
+    (
+        "text_missing",
+        "A busca por frase precisa de clap_text.onnx e tokenizer.json na pasta do modelo.",
+        "Phrase search needs clap_text.onnx and tokenizer.json in the model folder.",
+        "La búsqueda por frase necesita clap_text.onnx y tokenizer.json en la carpeta del modelo.",
+    ),
+    ("analysis", "Análise", "Analysis", "Análisis"),
+    ("analyzing", "Analisando", "Analyzing", "Analizando"),
+    ("listening", "IA ouvindo", "AI listening", "IA escuchando"),
+    ("pause", "Pausar", "Pause", "Pausar"),
+    ("resume", "Continuar", "Resume", "Continuar"),
+    ("paused", "pausado", "paused", "en pausa"),
+    (
+        "all_done",
+        "Tudo analisado",
+        "Everything analyzed",
+        "Todo analizado",
+    ),
+    (
+        "clean_missing",
+        "Esquecer arquivos que sumiram",
+        "Forget files that are gone",
+        "Olvidar archivos que ya no están",
+    ),
+    (
+        "remove_folder",
+        "Tirar pasta da biblioteca",
+        "Remove folder from library",
+        "Quitar carpeta de la biblioteca",
+    ),
+    ("offline", "desconectada", "offline", "desconectada"),
+    (
+        "empty_title",
+        "Adicione a pasta onde ficam seus samples",
+        "Add the folder where your samples live",
+        "Añade la carpeta donde están tus samples",
+    ),
+    (
+        "empty_body",
+        "O Soundcrate lê os nomes, mede cada som e deixa tudo pronto pra buscar. Nada sai do seu computador.",
+        "Soundcrate reads the names, measures every sound and gets it all ready to search. Nothing leaves your computer.",
+        "Soundcrate lee los nombres, mide cada sonido y deja todo listo para buscar. Nada sale de tu computadora.",
+    ),
+    (
+        "no_results",
+        "Nada encontrado com esses filtros.",
+        "Nothing matches these filters.",
+        "Nada coincide con estos filtros.",
+    ),
+    (
+        "drop_hint",
+        "Solte um áudio aqui pra achar parecidos, ou uma pasta pra adicionar.",
+        "Drop audio here to find similar sounds, or a folder to add it.",
+        "Suelta un audio aquí para buscar parecidos, o una carpeta para añadirla.",
+    ),
+    (
+        "drag_hint",
+        "Clique pra ouvir. Arraste pra DAW.",
+        "Click to listen. Drag into your DAW.",
+        "Haz clic para escuchar. Arrastra al DAW.",
+    ),
+    (
+        "drag_segment",
+        "Arrastar trecho",
+        "Drag selection",
+        "Arrastrar fragmento",
+    ),
+    (
+        "drag_adjusted",
+        "Arrastar versão no projeto",
+        "Drag project version",
+        "Arrastrar versión del proyecto",
+    ),
+    (
+        "select_hint",
+        "Arraste na forma de onda pra escolher um trecho.",
+        "Drag across the waveform to pick a section.",
+        "Arrastra sobre la onda para elegir un fragmento.",
+    ),
+    ("samples", "samples", "samples", "samples"),
+    ("found", "encontrados", "found", "encontrados"),
+    (
+        "scanning",
+        "Procurando samples em",
+        "Looking for samples in",
+        "Buscando samples en",
+    ),
+    ("scan_done", "pronto", "done", "listo"),
+    ("new_files", "novos", "new", "nuevos"),
+    ("playing", "Tocando", "Playing", "Reproduciendo"),
+    (
+        "cant_play",
+        "Não consegui tocar",
+        "Couldn't play",
+        "No pude reproducir",
+    ),
+    (
+        "dropped",
+        "foi solto em outro app.",
+        "was dropped in another app.",
+        "se soltó en otra app.",
+    ),
+    (
+        "drag_cancelled",
+        "Arrastar foi cancelado.",
+        "Drag cancelled.",
+        "Arrastre cancelado.",
+    ),
+    (
+        "cant_drag",
+        "Não deu pra arrastar",
+        "Couldn't drag",
+        "No se pudo arrastrar",
+    ),
+    (
+        "linux_drag",
+        "Arrastar pra fora ainda não funciona no Linux. O caminho foi copiado.",
+        "Dragging out doesn't work on Linux yet. The path was copied.",
+        "Arrastrar aún no funciona en Linux. Se copió la ruta.",
+    ),
+    (
+        "need_model",
+        "Sons parecidos precisam do modelo de IA. Veja em Ajustes.",
+        "Similar sounds need the AI model. See Settings.",
+        "Los sonidos parecidos necesitan el modelo de IA. Ve a Ajustes.",
+    ),
+    (
+        "not_heard_yet",
+        "A IA ainda não ouviu esse som. Ele entra na fila.",
+        "The AI hasn't heard this sound yet. It's in the queue.",
+        "La IA aún no escuchó este sonido. Está en la cola.",
+    ),
+    (
+        "in_collections",
+        "Nas coleções",
+        "In collections",
+        "En colecciones",
+    ),
+    ("loudness", "Volume", "Loudness", "Volumen"),
+    ("brightness", "Brilho", "Brightness", "Brillo"),
+    ("note", "Nota", "Note", "Nota"),
+    ("confidence", "certeza", "confidence", "certeza"),
+    (
+        "shortcuts",
+        "↑↓ navegar · espaço tocar · F favoritar · S parecidos · ⌘/Ctrl+F buscar",
+        "↑↓ move · space play · F favorite · S similar · ⌘/Ctrl+F search",
+        "↑↓ mover · espacio tocar · F favorito · S parecidos · ⌘/Ctrl+F buscar",
+    ),
+    ("version", "Versão", "Version", "Versión"),
+    ("bpm_any", "Qualquer BPM", "Any BPM", "Cualquier BPM"),
+    ("none", "Nenhum", "None", "Ninguno"),
+];
+
+pub fn t(lang: Lang, key: &str) -> &'static str {
+    match STRINGS.iter().find(|s| s.0 == key) {
+        Some((_, pt, en, es)) => match lang {
+            Lang::Pt => pt,
+            Lang::En => en,
+            Lang::Es => es,
+        },
+        None => "…",
+    }
+}
+
+/// (id, Portuguese, English, Spanish) for instruments and genres.
+const LABELS: &[(&str, &str, &str, &str)] = &[
+    ("808", "808", "808", "808"),
+    ("kick", "Kick", "Kick", "Bombo"),
+    ("snare", "Caixa", "Snare", "Caja"),
+    ("clap", "Palma", "Clap", "Palmada"),
+    ("hat", "Chimbal", "Hi hat", "Hi hat"),
+    ("hat_open", "Chimbal aberto", "Open hat", "Hi hat abierto"),
+    (
+        "hat_closed",
+        "Chimbal fechado",
+        "Closed hat",
+        "Hi hat cerrado",
+    ),
+    ("cymbal", "Prato", "Cymbal", "Platillo"),
+    ("tom", "Tom", "Tom", "Tom"),
+    ("rim", "Aro", "Rim", "Aro"),
+    ("shaker", "Shaker", "Shaker", "Shaker"),
+    ("perc", "Percussão", "Percussion", "Percusión"),
+    ("bass", "Baixo", "Bass", "Bajo"),
+    ("keys", "Teclado", "Keys", "Teclado"),
+    ("pad", "Pad", "Pad", "Pad"),
+    ("lead", "Lead", "Lead", "Lead"),
+    ("pluck", "Pluck", "Pluck", "Pluck"),
+    ("arp", "Arpejo", "Arp", "Arpegio"),
+    ("guitar", "Guitarra", "Guitar", "Guitarra"),
+    ("strings", "Cordas", "Strings", "Cuerdas"),
+    ("brass", "Metais", "Brass", "Metales"),
+    ("vocal", "Voz", "Vocal", "Voz"),
+    ("riser", "Riser", "Riser", "Riser"),
+    ("impact", "Impacto", "Impact", "Impacto"),
+    ("fx", "Efeito", "FX", "Efecto"),
+    ("synth", "Synth", "Synth", "Synth"),
+    ("melody", "Melodia", "Melody", "Melodía"),
+    ("drums", "Bateria", "Drums", "Batería"),
+    ("funk_br", "Funk BR", "Brazilian funk", "Funk brasileño"),
+    ("trap", "Trap", "Trap", "Trap"),
+    ("drill", "Drill", "Drill", "Drill"),
+    ("phonk", "Phonk", "Phonk", "Phonk"),
+    ("dnb", "Drum and bass", "Drum and bass", "Drum and bass"),
+    ("dubstep", "Dubstep", "Dubstep", "Dubstep"),
+    ("future_bass", "Future bass", "Future bass", "Future bass"),
+    ("house", "House", "House", "House"),
+    ("techno", "Techno", "Techno", "Techno"),
+    ("trance", "Trance", "Trance", "Trance"),
+    ("lofi", "Lo-fi", "Lo-fi", "Lo-fi"),
+    ("boom_bap", "Boom bap", "Boom bap", "Boom bap"),
+    ("hip_hop", "Hip hop", "Hip hop", "Hip hop"),
+    ("rnb", "R&B", "R&B", "R&B"),
+    ("reggaeton", "Reggaeton", "Reggaeton", "Reggaetón"),
+    ("afrobeats", "Afrobeats", "Afrobeats", "Afrobeats"),
+    ("amapiano", "Amapiano", "Amapiano", "Amapiano"),
+    ("jersey_club", "Jersey club", "Jersey club", "Jersey club"),
+    ("garage", "Garage", "Garage", "Garage"),
+    ("pop", "Pop", "Pop", "Pop"),
+    ("edm", "EDM", "EDM", "EDM"),
+    ("brega", "Brega e piseiro", "Brega", "Brega"),
+    (
+        "pagode",
+        "Pagode e samba",
+        "Pagode and samba",
+        "Pagode y samba",
+    ),
+    ("sertanejo", "Sertanejo", "Sertanejo", "Sertanejo"),
+    ("rock", "Rock", "Rock", "Rock"),
+    ("jazz", "Jazz", "Jazz", "Jazz"),
+    ("soul", "Soul", "Soul", "Soul"),
+    ("ambient", "Ambiente", "Ambient", "Ambiente"),
+];
+
+/// The display name of an instrument or genre id.
+pub fn label(lang: Lang, id: &str) -> String {
+    match LABELS.iter().find(|l| l.0 == id) {
+        Some((_, pt, en, es)) => match lang {
+            Lang::Pt => pt,
+            Lang::En => en,
+            Lang::Es => es,
+        }
+        .to_string(),
+        None => id.replace('_', " "),
+    }
+}
+
+/// English phrases that describe each instrument, for when the library has no
+/// named examples of it yet and the AI has to go by the description.
+pub fn describe_instrument(id: &str) -> String {
+    let what = match id {
+        "808" => "808 bass",
+        "kick" => "kick drum",
+        "snare" => "snare drum",
+        "hat" | "hat_closed" => "closed hi hat",
+        "hat_open" => "open hi hat",
+        "cymbal" => "crash cymbal",
+        "rim" => "rimshot",
+        "perc" => "percussion hit",
+        "keys" => "piano",
+        "fx" => "sound effect",
+        "vocal" => "vocal",
+        other => other,
+    };
+    format!("the sound of a {what}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_string_has_three_languages() {
+        for (key, pt, en, es) in STRINGS {
+            assert!(!pt.is_empty() && !en.is_empty() && !es.is_empty(), "{key}");
+        }
+        assert_eq!(t(Lang::Pt, "favorites"), "Favoritos");
+        assert_eq!(label(Lang::Pt, "snare"), "Caixa");
+        assert_eq!(label(Lang::En, "unknown_thing"), "unknown thing");
+        assert_eq!(Lang::from_code("pt_BR.UTF-8"), Some(Lang::Pt));
+    }
+
+    #[test]
+    fn every_instrument_and_genre_has_a_name() {
+        for (id, _) in soundcrate_core::tags::INSTRUMENTS
+            .iter()
+            .chain(soundcrate_core::tags::GENRES)
+        {
+            assert!(LABELS.iter().any(|l| l.0 == *id), "{id}");
+        }
+    }
+}

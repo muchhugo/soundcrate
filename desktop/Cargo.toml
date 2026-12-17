@@ -1,6 +1,6 @@
 [package]
 name = "soundcrate-desktop"
-description = "Phase 0 test: a GPUI window that lists samples, plays one on click and drags it into a DAW."
+description = "Soundcrate desktop app: browse, preview, find similar sounds and drag samples into a DAW."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -12,7 +12,17 @@ publish = false
 name = "soundcrate-desktop"
 path = "src/main.rs"
 
+[features]
+default = ["ort-download"]
+ort-download = ["soundcrate_core/ort-download"]
+ort-dynamic = ["soundcrate_core/ort-dynamic"]
+
 [dependencies]
+soundcrate_core = { path = "../core", default-features = false }
+anyhow = "1"
+dirs = "6"
+notify = "8"
+sys-locale = "0.3"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"] }
