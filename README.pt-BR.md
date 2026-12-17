@@ -21,7 +21,15 @@ Fase 0: três testes técnicos pequenos antes de construir o app.
    ir junto num app gratuito.
 
 O CI `Phase 0` roda os três no macOS, Windows e Linux e guarda as versões de
-teste da janela pra baixar.
+teste da janela pra baixar. Os resultados até agora estão em
+[docs/phase0.md](docs/phase0.md) (em inglês).
+
+## Contribuir
+
+Veja o [CONTRIBUTING.pt-BR.md](CONTRIBUTING.pt-BR.md) para compilar, testar e
+mandar uma mudança, e o [SECURITY.pt-BR.md](SECURITY.pt-BR.md) para avisar de
+um problema de segurança. As regras do projeto estão em
+[docs/engineering](docs/engineering/DEVELOPMENT-STANDARDS.md) (em inglês).
 
 ## Licença
 

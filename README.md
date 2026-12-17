@@ -18,7 +18,8 @@ Phase 0: three small technical tests before the app is built.
 | 3. Model license | below | The weights can ship inside a free app. |
 
 The CI workflow `Phase 0` runs all three on macOS, Windows and Linux and keeps
-the test builds of the window as downloads.
+the test builds of the window as downloads. Results so far are in
+[docs/phase0.md](docs/phase0.md).
 
 ### Model
 
@@ -46,6 +47,12 @@ cargo run -p soundcrate-desktop -- ~/Samples   # window
 
 On Linux the window needs the X11, Wayland, Vulkan, fontconfig and ALSA
 development packages (see `.github/workflows/phase0.yml`).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test and send a change,
+and [SECURITY.md](SECURITY.md) to report a security problem. The project's rules
+are in [docs/engineering](docs/engineering/DEVELOPMENT-STANDARDS.md).
 
 ## License
 
