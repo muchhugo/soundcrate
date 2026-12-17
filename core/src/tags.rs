@@ -67,11 +67,33 @@ pub const INSTRUMENTS: &[(&str, &[&str])] = &[
     ("clap", &["clap", "claps", "clp", "palma", "palmas"]),
     (
         "hat_open",
-        &["ohh", "ohat", "openhat", "openhh", "openhihat"],
+        &[
+            "ohh",
+            "ohat",
+            "openhat",
+            "openhh",
+            "openhihat",
+            "hat open",
+            "hh open",
+            "hihat open",
+            "hat aberto",
+            "chimbal aberto",
+        ],
     ),
     (
         "hat_closed",
-        &["chh", "chat", "closedhat", "closedhh", "closedhihat"],
+        &[
+            "chh",
+            "chat",
+            "closedhat",
+            "closedhh",
+            "closedhihat",
+            "hat closed",
+            "hh closed",
+            "hihat closed",
+            "hat fechado",
+            "chimbal fechado",
+        ],
     ),
     (
         "hat",
@@ -479,8 +501,20 @@ fn bpm(words: &[String], may_be_loop: bool) -> Option<f32> {
     if !may_be_loop {
         return None;
     }
+    // A number followed by a unit is a sample rate, bit depth or size
+    // ("96k", "24bit"), never a tempo.
+    const UNITS: &[&str] = &[
+        "k", "khz", "hz", "bit", "bits", "kbps", "ms", "s", "sec", "mb",
+    ];
     let lone: Vec<f32> = words
         .iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            !words
+                .get(i + 1)
+                .is_some_and(|n| UNITS.contains(&n.as_str()))
+        })
+        .map(|(_, w)| w)
         .filter(|w| w.as_str() != "808" && w.as_str() != "909" && w.as_str() != "707")
         .filter_map(num)
         .filter(|n| (60.0..=200.0).contains(n))
@@ -583,6 +617,11 @@ mod tests {
         assert_eq!(tags("Pack/Open Hat 2.wav").instrument, Some("hat_open"));
         assert_eq!(tags("Pack/OHH_03.wav").instrument, Some("hat_open"));
         assert_eq!(tags("Pack/hi hat 3.wav").instrument, Some("hat"));
+        assert_eq!(tags("Pack/hat_closed.wav").instrument, Some("hat_closed"));
+        assert_eq!(
+            tags("Pack/Chimbal Aberto 1.wav").instrument,
+            Some("hat_open")
+        );
         assert_eq!(tags("Pack/808 Mafia Glide C.wav").instrument, Some("808"));
         assert_eq!(tags("Pack/Bass/deep one.wav").instrument, Some("bass"));
         assert_eq!(
@@ -645,6 +684,11 @@ mod tests {
         assert_eq!(tags("Pack/Snare A.wav").key, None);
         assert_eq!(tags("Pack/808 long.wav").bpm, None);
         assert_eq!(tags("Pack/One Shots/Kick 120.wav").bpm, None);
+        // Sample rates and bit depths are not tempos.
+        let t = tags("Pack/snare_low_96k.wav");
+        assert_eq!(t.bpm, None);
+        assert_ne!(t.kind, Some(Kind::Loop));
+        assert_eq!(tags("Pack/Pad 24bit.wav").bpm, None);
         assert_eq!(
             tags("Pack/One Shots/Kick 120.wav").kind,
             Some(Kind::OneShot)
