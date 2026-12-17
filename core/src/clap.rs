@@ -106,7 +106,9 @@ impl ClapAudio {
             "unexpected output shape {shape:?}"
         );
         Ok(data
-            .chunks_exact(DIM)
+            .as_chunks::<DIM>()
+            .0
+            .iter()
             .map(|c| {
                 let mut v = c.to_vec();
                 normalize(&mut v);

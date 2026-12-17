@@ -30,6 +30,25 @@ jobs:
       - name: Test
         run: cargo test --locked -p soundcrate_core
 
+  # Formatting and lints, the same commands CONTRIBUTING.md asks for.
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal -c rustfmt,clippy && rustup default stable
+      - name: Linux libraries
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev \
+            libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libasound2-dev
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
   # Test 2: CLAP exported to ONNX and run from Rust gives the same vectors as
   # the original model in Python.
   clap:
