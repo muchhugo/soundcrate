@@ -7,5 +7,6 @@ pub mod audio;
 pub mod clap;
 pub mod db;
 pub mod scan;
+pub mod similar;
 pub mod stretch;
 pub mod tags;
