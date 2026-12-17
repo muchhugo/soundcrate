@@ -246,6 +246,27 @@ pub const INSTRUMENTS: &[(&str, &[&str])] = &[
 ];
 
 /// Genre ids and the words or word pairs that mean them.
+/// Instrument ids that have no pitch worth measuring.
+pub const DRUMS: &[&str] = &[
+    "kick",
+    "snare",
+    "clap",
+    "hat_open",
+    "hat_closed",
+    "hat",
+    "cymbal",
+    "tom",
+    "rim",
+    "shaker",
+    "perc",
+    "drums",
+];
+
+/// True for drum sounds, whose measured key is noise.
+pub fn is_drum(instrument: &str) -> bool {
+    DRUMS.contains(&instrument)
+}
+
 pub const GENRES: &[(&str, &[&str])] = &[
     (
         "funk_br",

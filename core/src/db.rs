@@ -659,9 +659,17 @@ impl Library {
         {
             set_bpm(&self.conn, id, Some(b), Source::Dsp)?;
         }
+        let instrument: Option<String> = self
+            .conn
+            .query_row("SELECT instrument FROM files WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        let drum = instrument.as_deref().is_some_and(crate::tags::is_drum);
         if let Some(k) = &a.key {
             // Keys measured on drums are noise; only keep confident ones.
-            if k.confidence >= 0.5 {
+            if k.confidence >= 0.5 && !drum {
                 set_key(&self.conn, id, Some((k.tonic, k.minor)), Source::Dsp)?;
             }
         }
@@ -769,6 +777,14 @@ impl Library {
             &sql,
             params![id, value, src_s, conf.map(f64::from), src as i64],
         )?;
+        if field == "instrument" && value.is_some_and(crate::tags::is_drum) {
+            // A key measured before we knew it was a drum is noise.
+            self.conn.execute(
+                "UPDATE files SET key_tonic = NULL, key_minor = NULL, key_src = NULL
+                 WHERE id = ?1 AND key_src = 'dsp'",
+                [id],
+            )?;
+        }
         index_search(&self.conn, id)?;
         Ok(())
     }
@@ -837,6 +853,22 @@ impl Library {
         );
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Samples whose instrument (or genre) nothing better than a guess has
+    /// set: what the classifier labels.
+    pub fn label_targets(&self, field: &str) -> Result<Vec<i64>> {
+        let src = match field {
+            "instrument" => "instrument_src",
+            "genre" => "genre_src",
+            _ => anyhow::bail!("unknown label {field}"),
+        };
+        let sql = format!(
+            "SELECT id FROM files WHERE missing = 0 AND ({src} IS NULL OR {src} IN ('ai', 'dsp'))"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -910,6 +942,15 @@ impl Library {
             [collection, file],
         )?;
         Ok(())
+    }
+
+    /// The collections a sample is in.
+    pub fn collections_of(&self, file: i64) -> Result<Vec<i64>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT collection_id FROM collection_items WHERE file_id = ?1")?;
+        let rows = st.query_map([file], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     // ---- duplicates -------------------------------------------------------
@@ -1377,6 +1418,8 @@ mod tests {
             .unwrap();
         assert_eq!(in_c.len(), 1);
         assert_eq!(lib.collections().unwrap()[0].files, 1);
+        assert_eq!(lib.collections_of(ids[2]).unwrap(), vec![c]);
+        assert_eq!(lib.label_targets("instrument").unwrap().len(), 3);
         assert_eq!(lib.exact_duplicates().unwrap(), vec![vec![ids[0], ids[1]]]);
         assert_eq!(relative_key(9, true), (0, false));
         assert_eq!(relative_key(0, false), (9, true));
