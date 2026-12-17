@@ -1,0 +1,52 @@
+# Agent instructions
+
+Soundcrate is a desktop sample browser in Rust: `core/` (audio decoding, CLAP
+through ONNX Runtime, the `soundcrate` command line) and `desktop/` (the GPUI
+window). `models/` holds Python scripts used only in development.
+
+## Read before working
+
+1. Confirm the branch, revision and pending changes. Keep work that isn't yours.
+2. Read [docs/engineering/DEVELOPMENT-STANDARDS.md](docs/engineering/DEVELOPMENT-STANDARDS.md)
+   for the rules that touch your task (naming, languages, commits, checks).
+3. Read [docs/engineering/DOMAIN-GLOSSARY.md](docs/engineering/DOMAIN-GLOSSARY.md)
+   when the task touches samples, clips, embeddings or similarity.
+4. Read [docs/phase0.md](docs/phase0.md) before changing the model, the ONNX
+   export or the audio pipeline: it has the measured results the stack rests on.
+
+A link is not a read. Open the files above when the task needs them.
+
+## Rules that matter most here
+
+- Code, identifiers, comments and technical docs in English. Commit
+  descriptions and PR text in Brazilian Portuguese, with English Conventional
+  Commit types and scopes (`feat(core): ...`). The window's text is Portuguese
+  for now.
+- Never write, move or delete the user's sample files. The app reads them.
+- Keep `core/` free of UI code; `desktop/` uses it as a library.
+- Check official docs for the installed versions (`Cargo.lock`): GPUI 0.3.0,
+  ort 2.0.0-rc.15, rodio 0.23, symphonia 0.5, rubato 0.16, drag 2.2.0.
+- Don't add dependencies, upgrade versions or refactor outside the task.
+- Don't claim a check ran unless you ran it. Drag into a DAW and audio on a real
+  device can only be checked on a real Mac or Windows machine.
+
+## Verified commands
+
+Run from the repository root. Evidence is in the standards file.
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked -p soundcrate_core
+cargo run -p soundcrate-desktop -- <sample folder>
+```
+
+`cargo test -p soundcrate_core` downloads ONNX Runtime at build time. To use a
+local copy instead: `--no-default-features --features ort-dynamic` with
+`ORT_DYLIB_PATH` pointing at `libonnxruntime`.
+
+## Git
+
+Hugo Masuk is the author of commits; an agent that helped adds itself as
+`Co-Authored-By`. One logical change per commit. Don't push to `main`, merge,
+tag or publish a release unless Hugo asked for it in the task. Never force push.
