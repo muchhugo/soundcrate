@@ -51,9 +51,16 @@ pub fn models_dir(lib: &Library) -> PathBuf {
         .unwrap_or_else(|| data_dir().join("models"))
 }
 
+fn uses_default_models_dir(lib: &Library) -> bool {
+    lib.setting("models_dir").ok().flatten().is_none()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelState {
     Missing,
+    /// Bytes done and bytes in total.
+    Downloading(u64, u64),
+    DownloadFailed(String),
     Loading,
     Ready,
     Failed(String),
@@ -425,6 +432,8 @@ fn parallel_map<T: Sync, R: Send>(
 
 struct Models {
     dir: PathBuf,
+    /// The folder is the default one, so the app may download the model there.
+    may_download: bool,
     audio: Option<ClapAudio>,
     text: Option<ClapText>,
     text_failed: bool,
@@ -452,6 +461,7 @@ fn ai_thread(
     };
     let mut models = Models {
         dir: models_dir(&lib),
+        may_download: uses_default_models_dir(&lib),
         audio: None,
         text: None,
         text_failed: false,
@@ -468,6 +478,7 @@ fn ai_thread(
                 AiCmd::ReloadModel => {
                     models = Models {
                         dir: models_dir(&lib),
+                        may_download: uses_default_models_dir(&lib),
                         audio: None,
                         text: None,
                         text_failed: false,
@@ -562,6 +573,20 @@ fn ai_thread(
 
 fn load_audio_model(models: &mut Models, ev: &Sender<Event>) {
     let path = models.audio_path();
+    // A release build fills in any model file that is missing from the
+    // default folder; other builds ask for the folder in Settings.
+    if let Some((url, files)) = crate::download::source().filter(|_| models.may_download)
+        && files.iter().any(|f| !models.dir.join(&f.name).is_file())
+    {
+        let _ = ev.send(Event::Model(ModelState::Downloading(0, 0)));
+        let result = crate::download::download(&url, &files, &models.dir, |done, total| {
+            let _ = ev.send(Event::Model(ModelState::Downloading(done, total)));
+        });
+        if let Err(e) = result {
+            let _ = ev.send(Event::Model(ModelState::DownloadFailed(format!("{e:#}"))));
+            return;
+        }
+    }
     if !path.is_file() {
         let _ = ev.send(Event::Model(ModelState::Missing));
         return;

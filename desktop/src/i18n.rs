@@ -212,6 +212,24 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
         "Modelo no encontrado. Elige la carpeta con clap_audio.onnx.",
     ),
     (
+        "models_downloading",
+        "Baixando o modelo de IA",
+        "Downloading the AI model",
+        "Descargando el modelo de IA",
+    ),
+    (
+        "models_download_failed",
+        "O download do modelo não terminou. Confira a internet e tente de novo",
+        "The model download didn't finish. Check the internet and try again",
+        "La descarga del modelo no terminó. Revisa internet e inténtalo de nuevo",
+    ),
+    (
+        "models_retry",
+        "Tentar de novo",
+        "Try again",
+        "Intentar de nuevo",
+    ),
+    (
         "models_loading",
         "Carregando o modelo…",
         "Loading the model…",

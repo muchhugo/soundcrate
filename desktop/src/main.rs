@@ -7,6 +7,7 @@
 //! the rows it shows, reads them again in the background whenever the search,
 //! the filters or the library change, and leaves all slow work to [`engine`].
 
+mod download;
 mod drag_out;
 mod engine;
 mod i18n;

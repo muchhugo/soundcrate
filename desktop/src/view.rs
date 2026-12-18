@@ -1212,6 +1212,9 @@ impl Browser {
         if let Some((_, found)) = self.scanning {
             progress.push(format!("{} {found}…", t(lang, "scanning")));
         }
+        if let ModelState::Downloading(done, total) = self.model {
+            progress.push(download_text(lang, done, total));
+        }
         if s.files > 0 {
             if s.analyzed < s.files {
                 progress.push(format!(
@@ -1327,6 +1330,8 @@ impl Browser {
         );
         let model_text = match &self.model {
             ModelState::Missing => t(lang, "models_missing").to_string(),
+            ModelState::Downloading(done, total) => download_text(lang, *done, *total),
+            ModelState::DownloadFailed(e) => format!("{}: {e}", t(lang, "models_download_failed")),
             ModelState::Loading => t(lang, "models_loading").to_string(),
             ModelState::Ready => t(lang, "models_ready").to_string(),
             ModelState::Failed(e) => format!("{}: {e}", t(lang, "models_failed")),
@@ -1414,11 +1419,25 @@ impl Browser {
                         .text_color(rgb(FAINT))
                         .child(self.models_dir().display().to_string()),
                 )
-                .child(div().flex().pt_1().child(
-                    button("choose-models", t(lang, "choose_models")).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.choose_models(cx)),
-                    ),
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .pt_1()
+                        .child(button("choose-models", t(lang, "choose_models")).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.choose_models(cx)),
+                        ))
+                        .when(matches!(self.model, ModelState::DownloadFailed(_)), |d| {
+                            d.child(button("retry-model", t(lang, "models_retry")).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    if let Some(e) = &this.engine {
+                                        e.reload_model();
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
+                )
                 .child(section(t(lang, "folders")))
                 .children(self.roots.iter().map(|r| {
                     let rid = r.id;
@@ -1555,4 +1574,18 @@ impl Render for Browser {
             .child(self.status_bar(cx))
             .when(self.settings_open, |d| d.child(self.settings(cx)))
     }
+}
+
+fn download_text(lang: Lang, done: u64, total: u64) -> String {
+    const MB: u64 = 1_000_000;
+    if total == 0 {
+        return format!("{}…", t(lang, "models_downloading"));
+    }
+    format!(
+        "{} {}% ({} / {} MB)",
+        t(lang, "models_downloading"),
+        done * 100 / total,
+        done / MB,
+        total / MB
+    )
 }
