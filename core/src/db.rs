@@ -5,10 +5,13 @@
 //! same or a weaker source, so a user's correction is never undone by a rescan
 //! and a clear file name beats a guess from the audio.
 
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 
 use crate::analysis::Analysis;
 use crate::tags::{self, Kind, NameTags};
@@ -212,6 +215,11 @@ CREATE TABLE IF NOT EXISTS files (
     UNIQUE (root_id, rel_path)
 );
 CREATE INDEX IF NOT EXISTS files_fingerprint ON files (fingerprint);
+CREATE TABLE IF NOT EXISTS duplicate_digests (
+    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    stamp TEXT NOT NULL,
+    sha256 BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS analysis (
     file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
     version INTEGER NOT NULL,
@@ -516,7 +524,8 @@ impl Library {
                 "UPDATE files SET size = ?2, mtime = ?3, fingerprint = ?4, missing = 0 WHERE id = ?1",
                 params![id, f.size, f.mtime, f.fingerprint],
             )?;
-            // The audio changed: measure and listen to it again.
+            // The audio changed: verify, measure, and listen to it again.
+            tx.execute("DELETE FROM duplicate_digests WHERE file_id = ?1", [id])?;
             tx.execute("DELETE FROM analysis WHERE file_id = ?1", [id])?;
             tx.execute("DELETE FROM embeddings WHERE file_id = ?1", [id])?;
             clear_source(&tx, *id, Source::Dsp)?;
@@ -1243,8 +1252,18 @@ impl Library {
 
     // ---- duplicates -------------------------------------------------------
 
-    /// Groups of samples with identical current bytes, largest groups first.
+    /// Groups of samples with matching full SHA-256 digests, largest groups first.
+    ///
+    /// The cheap scan fingerprint only shortlists candidates; it is never proof
+    /// of a duplicate. Reuse a full digest only for the current on-disk version.
     pub fn exact_duplicates(&self) -> Result<Vec<Vec<i64>>> {
+        self.exact_duplicates_with(sample_digest)
+    }
+
+    fn exact_duplicates_with(
+        &self,
+        digest: impl Fn(&Path, u64, &str) -> io::Result<[u8; 32]>,
+    ) -> Result<Vec<Vec<i64>>> {
         let mut st = self.conn.prepare(
             "WITH candidates AS (
                  SELECT f.size, f.fingerprint
@@ -1252,40 +1271,89 @@ impl Library {
                  WHERE f.missing = 0 AND r.online = 1 AND f.fingerprint <> ''
                  GROUP BY f.size, f.fingerprint HAVING count(*) > 1
              )
-             SELECT f.id, r.path, f.rel_path, f.size
+             SELECT f.id, r.path, f.rel_path, f.size, f.mtime, f.fingerprint, d.stamp, d.sha256
              FROM candidates c JOIN files f ON f.size = c.size AND f.fingerprint = c.fingerprint
-             JOIN roots r ON r.id = f.root_id WHERE f.missing = 0 AND r.online = 1
+             JOIN roots r ON r.id = f.root_id
+             LEFT JOIN duplicate_digests d ON d.file_id = f.id
+             WHERE f.missing = 0 AND r.online = 1
              ORDER BY f.id",
         )?;
         let mut rows = st.query([])?;
-        let mut groups = std::collections::HashMap::<u64, Vec<(PathBuf, Vec<i64>)>>::new();
+        let mut groups = std::collections::HashMap::<[u8; 32], Vec<i64>>::new();
+        let mut refreshes = Vec::new();
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             let root: String = row.get(1)?;
             let relative: String = row.get(2)?;
-            let size: i64 = row.get(3)?;
-            let path = Path::new(&root).join(relative);
-            let Ok(size) = u64::try_from(size) else {
+            let scanned_size: i64 = row.get(3)?;
+            let Ok(size) = u64::try_from(scanned_size) else {
                 continue;
             };
-            let Ok(hash) = sample_hash(&path, size) else {
+            let path = Path::new(&root).join(&relative);
+            let Ok(stamp) = sample_path_stamp(&path, size) else {
                 continue;
             };
-            let representatives = groups.entry(hash).or_default();
-            if let Some((_, ids)) = representatives
-                .iter_mut()
-                .find(|(first, _)| same_sample_bytes(first, &path, size).unwrap_or(false))
-            {
-                ids.push(id);
+            let cached_stamp: Option<String> = row.get(6)?;
+            let cached_digest = if cached_stamp.as_deref() == Some(stamp.as_str()) {
+                let data: Option<Vec<u8>> = row.get(7)?;
+                data.and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
             } else {
-                representatives.push((path, vec![id]));
-            }
+                None
+            };
+            let hash = if let Some(hash) = cached_digest {
+                hash
+            } else {
+                let Ok(hash) = digest(&path, size, &stamp) else {
+                    continue;
+                };
+                let mtime: i64 = row.get(4)?;
+                let fingerprint: String = row.get(5)?;
+                refreshes.push((
+                    id,
+                    root,
+                    relative,
+                    scanned_size,
+                    mtime,
+                    fingerprint,
+                    stamp,
+                    hash,
+                ));
+                hash
+            };
+            groups.entry(hash).or_default().push(id);
         }
-        let mut out: Vec<_> = groups
-            .into_values()
-            .flatten()
-            .filter_map(|(_, ids)| (ids.len() > 1).then_some(ids))
-            .collect();
+        drop(rows);
+        drop(st);
+
+        if !refreshes.is_empty() {
+            // Never keep a write lock while opening or hashing audio. Recheck
+            // the scanned row in case a background scan updated it meanwhile.
+            let tx = self.conn.unchecked_transaction()?;
+            {
+                let mut save = tx.prepare(
+                    "INSERT INTO duplicate_digests (file_id, stamp, sha256)
+                     SELECT f.id, ?7, ?8 FROM files f JOIN roots r ON r.id = f.root_id
+                     WHERE f.id = ?1 AND r.path = ?2 AND f.rel_path = ?3
+                       AND f.size = ?4 AND f.mtime = ?5 AND f.fingerprint = ?6
+                       AND f.missing = 0 AND r.online = 1
+                     ON CONFLICT(file_id) DO UPDATE SET stamp = excluded.stamp, sha256 = excluded.sha256",
+                )?;
+                for (id, root, relative, size, mtime, fingerprint, stamp, hash) in refreshes {
+                    save.execute(params![
+                        id,
+                        root,
+                        relative,
+                        size,
+                        mtime,
+                        fingerprint,
+                        stamp,
+                        &hash[..]
+                    ])?;
+                }
+            }
+            tx.commit()?;
+        }
+        let mut out: Vec<_> = groups.into_values().filter(|ids| ids.len() > 1).collect();
         out.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         Ok(out)
     }
@@ -1319,52 +1387,66 @@ pub fn relative_key(tonic: u8, minor: bool) -> (u8, bool) {
     }
 }
 
-fn open_sample_for_comparison(path: &Path, size: u64) -> std::io::Result<std::fs::File> {
-    let matches = |meta: std::fs::Metadata| meta.is_file() && meta.len() == size;
-    if matches(std::fs::metadata(path)?) {
-        let file = std::fs::File::open(path)?;
-        if matches(file.metadata()?) {
-            return Ok(file);
-        }
+/// Cheap file version for cache validation; full precision is independent of
+/// the scanner's stored timestamp. Unix change time also catches replacements
+/// and writes followed by restoring the old modification time.
+fn sample_stamp(meta: &Metadata, size: u64) -> io::Result<String> {
+    if !meta.is_file() || meta.len() != size {
+        return Err(io::Error::other(
+            "sample changed size or is not a regular file",
+        ));
     }
-    Err(std::io::Error::other("sample changed since its scan"))
+    let mut stamp = format!("{size}:{:?}", meta.modified()?);
+    #[cfg(unix)]
+    {
+        use std::fmt::Write as _;
+        use std::os::unix::fs::MetadataExt;
+        let _ = write!(
+            stamp,
+            ":{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        );
+    }
+    #[cfg(windows)]
+    {
+        // Stable std exposes creation and last-write times, not the NT file
+        // identifier/change time. A rewrite preserving both times and size
+        // is indistinguishable unless the scanner detects a changed row.
+        use std::fmt::Write as _;
+        use std::os::windows::fs::MetadataExt;
+        let _ = write!(stamp, ":{}", meta.creation_time());
+    }
+    Ok(stamp)
 }
 
-/// An ephemeral whole-file hash avoids comparing unrelated shortlist members
-/// pairwise. A matching hash is never enough to call two samples identical.
-fn sample_hash(path: &Path, mut size: u64) -> std::io::Result<u64> {
-    use std::hash::{DefaultHasher, Hasher};
-    use std::io::Read;
+fn sample_path_stamp(path: &Path, size: u64) -> io::Result<String> {
+    // Like scanning, compare the regular target of an intentional file link.
+    sample_stamp(&fs::metadata(path)?, size)
+}
 
-    let mut file = open_sample_for_comparison(path, size)?;
-    let mut hash = DefaultHasher::new();
-    let mut buf = [0; 16 * 1024];
+fn sample_digest(path: &Path, mut size: u64, stamp: &str) -> io::Result<[u8; 32]> {
+    let total_size = size;
+    let mut file = File::open(path)?;
+    if sample_stamp(&file.metadata()?, total_size)? != stamp {
+        return Err(io::Error::other("sample changed while opening it"));
+    }
+    let mut hash = Sha256::new();
+    let mut buf = [0; 64 * 1024];
     while size > 0 {
         let len = size.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..len])?;
-        hash.write(&buf[..len]);
+        hash.update(&buf[..len]);
         size -= len as u64;
     }
-    Ok(hash.finish())
-}
-
-fn same_sample_bytes(a: &Path, b: &Path, mut size: u64) -> std::io::Result<bool> {
-    use std::io::Read;
-
-    let mut a = open_sample_for_comparison(a, size)?;
-    let mut b = open_sample_for_comparison(b, size)?;
-    let mut left = [0; 16 * 1024];
-    let mut right = [0; 16 * 1024];
-    while size > 0 {
-        let len = size.min(left.len() as u64) as usize;
-        a.read_exact(&mut left[..len])?;
-        b.read_exact(&mut right[..len])?;
-        if left[..len] != right[..len] {
-            return Ok(false);
-        }
-        size -= len as u64;
+    if sample_stamp(&file.metadata()?, total_size)? != stamp
+        || sample_path_stamp(path, total_size)? != stamp
+    {
+        return Err(io::Error::other("sample changed while reading it"));
     }
-    Ok(a.read(&mut left[..1])? == 0 && b.read(&mut right[..1])? == 0)
+    Ok(hash.finalize().into())
 }
 
 /// Points a hidden sample at the file it moved to, keeping its favorites,
@@ -1386,6 +1468,9 @@ fn move_file(
              pack_dir = ?7, ext = ?8, mtime = ?9, missing = 0 WHERE id = ?1",
         params![id, root, rel_path, name, folder, pack, pack_dir, ext, mtime],
     )?;
+    // Moves are inferred using a partial fingerprint: don't trust the old
+    // path's full digest for the new file, even if the scan metadata matches.
+    conn.execute("DELETE FROM duplicate_digests WHERE file_id = ?1", [id])?;
     clear_source(conn, id, Source::Name)?;
     apply_name_tags(conn, id, &tags)?;
     index_search(conn, id)?;
@@ -1848,6 +1933,86 @@ mod tests {
         );
         std::fs::write(folder.path().join("b.wav"), [3; 101]).unwrap();
         assert!(lib.exact_duplicates().unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicate_digests_survive_reopening_and_only_refresh_modified_candidates() {
+        let folder = tempfile::tempdir().unwrap();
+        let db = folder.path().join("library.sqlite");
+        let samples = folder.path().join("samples");
+        fs::create_dir(&samples).unwrap();
+        for name in ["a.wav", "b.wav", "unique.wav"] {
+            fs::write(samples.join(name), [1; 100]).unwrap();
+        }
+        let mut lib = Library::open(&db).unwrap();
+        let root = lib.add_root(&samples).unwrap();
+        let new = [
+            nf("a.wav", "candidate"),
+            nf("b.wav", "candidate"),
+            nf("unique.wav", "uncorrelated-fingerprint"),
+        ];
+        lib.apply_scan(root, "samples", &new, &[], &[]).unwrap();
+        let initial = lib
+            .exact_duplicates_with(|path, size, stamp| {
+                assert_ne!(path.file_name().unwrap(), "unique.wav");
+                sample_digest(path, size, stamp)
+            })
+            .unwrap();
+        assert_eq!(initial.iter().map(Vec::len).collect::<Vec<_>>(), [2]);
+        drop(lib);
+
+        let mut lib = Library::open(&db).unwrap();
+        assert_eq!(
+            lib.exact_duplicates_with(|_, _, _| panic!("cached sample was reread"))
+                .unwrap(),
+            initial
+        );
+
+        // Same byte length and deliberately unchanged indexed fingerprint; the
+        // actual file stamp, not just its database row, must invalidate reuse.
+        let changed = samples.join("b.wav");
+        let old_time = fs::metadata(&changed).unwrap().modified().unwrap();
+        fs::write(&changed, [2; 100]).unwrap();
+        File::options()
+            .write(true)
+            .open(&changed)
+            .unwrap()
+            .set_modified(old_time - std::time::Duration::from_secs(60))
+            .unwrap();
+        let reads = std::cell::Cell::new(0);
+        assert!(
+            lib.exact_duplicates_with(|path, size, stamp| {
+                assert_eq!(path, changed);
+                reads.set(reads.get() + 1);
+                sample_digest(path, size, stamp)
+            })
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(reads.get(), 1);
+        assert!(
+            lib.exact_duplicates_with(|_, _, _| panic!("refreshed sample was reread"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // A committed scanner update must also drop the digest, even when
+        // the filesystem stamp itself hasn't changed since hashing.
+        let mut scan_change = nf("b.wav", "candidate");
+        scan_change.mtime = 2;
+        lib.add_scanned(root, "samples", &[], &[(initial[0][1], scan_change)])
+            .unwrap();
+        reads.set(0);
+        assert!(
+            lib.exact_duplicates_with(|path, size, stamp| {
+                assert_eq!(path, changed);
+                reads.set(reads.get() + 1);
+                sample_digest(path, size, stamp)
+            })
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(reads.get(), 1);
     }
 
     fn nf(rel: &str, fp: &str) -> NewFile {
