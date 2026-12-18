@@ -227,6 +227,7 @@ pub struct Browser {
     pub scores: HashMap<i64, f32>,
     pub loaded: bool,
     generation: u64,
+    preview_generation: u64,
     pub selected: Option<i64>,
     pub playing: Option<i64>,
     pub(crate) press: Option<(usize, Point<Pixels>)>,
@@ -442,6 +443,7 @@ impl Browser {
             scores: HashMap::new(),
             loaded: false,
             generation: 0,
+            preview_generation: 0,
             selected: None,
             playing: None,
             press: None,
@@ -1281,6 +1283,8 @@ impl Browser {
         else {
             return;
         };
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let generation = self.preview_generation;
         let adjust = self.adjustment(&row);
         let section = self.selection.filter(|_| self.selected == Some(id));
         if adjust.is_none() && section.is_none() {
@@ -1331,6 +1335,11 @@ impl Browser {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
+                if this.preview_generation != generation {
+                    // An older preparation must not replace a newer preview.
+                    cx.background_spawn(async move { drop(result) }).detach();
+                    return;
+                }
                 let lang = this.lang;
                 match result {
                     Ok((audio, out)) => {
@@ -1410,6 +1419,7 @@ impl Browser {
 
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
         if self.player.is_playing() {
+            self.preview_generation = self.preview_generation.wrapping_add(1);
             self.player.stop();
             self.playing = None;
             cx.notify();
