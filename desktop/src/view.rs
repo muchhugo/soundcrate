@@ -61,6 +61,10 @@ const ROW_H: f32 = 48.0;
 const ROW_H_COMPACT: f32 = 36.0;
 /// Width of the short waveform in each row.
 const MINI_WAVE_W: f32 = 150.0;
+
+fn row_cover_side(compact: bool) -> f32 {
+    if compact { 26.0 } else { 36.0 }
+}
 /// Below this window width the filters open over the list.
 const NARROW_W: f32 = 1180.0;
 /// Space between the window's edge and the page.
@@ -606,7 +610,24 @@ impl Browser {
                     14.0,
                     if self.phrase_mode { TEXT() } else { DIM() },
                 ))
-                .child(div().flex_1().min_w_0().child(self.search.clone())),
+                .child(div().flex_1().min_w_0().child(self.search.clone()))
+                .when(!self.narrow, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px_1()
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(rgb(BORDER()))
+                            .text_xs()
+                            .text_color(rgb(DIM()))
+                            .child(if cfg!(target_os = "macos") {
+                                "Cmd+F"
+                            } else {
+                                "Ctrl+F"
+                            }),
+                    )
+                }),
         );
         self.window_bar("top-bar", cx)
             .child(
@@ -1835,6 +1856,11 @@ impl Browser {
                 .child(
                     button("close-mode", t(lang, "close"))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.exit_mode(cx))),
+                )
+                .with_animation(
+                    "result-mode",
+                    Animation::new(Duration::from_millis(120)),
+                    |d, progress| d.opacity(0.76 + 0.24 * progress),
                 ),
         )
     }
@@ -1882,11 +1908,7 @@ impl Browser {
             .text_color(rgb(FAINT()))
             .border_b_1()
             .border_color(rgb(BORDER()))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(if self.compact { 28.0 } else { 40.0 })),
-            )
+            .child(div().flex_none().w(px(row_cover_side(self.compact))))
             .child(column("h-name", t(lang, "col_name"), Sort::Name, None))
             .when(ranked, |d| {
                 d.child(div().flex_none().w(px(40.0)).child("%"))
@@ -2015,7 +2037,7 @@ impl Browser {
             None
         };
         let row_h = if self.compact { ROW_H_COMPACT } else { ROW_H };
-        let cover_side = if self.compact { 26.0 } else { 36.0 };
+        let cover_side = row_cover_side(self.compact);
         let (root, pack_dir) = (row.root_id, row.pack_dir.clone());
         let pack_dir_2 = pack_dir.clone();
         div()
