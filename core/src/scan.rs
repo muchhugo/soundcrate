@@ -3,7 +3,9 @@
 //! rescan of a large, unchanged library takes a moment.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::fs::{self, ReadDir};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -57,10 +59,27 @@ pub fn scan_root(
     root_id: i64,
     progress: &mut dyn FnMut(ScanProgress),
 ) -> Result<ScanReport> {
+    scan_root_with(lib, root_id, progress, |dir| fs::read_dir(dir))
+}
+
+fn scan_root_with(
+    lib: &mut Library,
+    root_id: i64,
+    progress: &mut dyn FnMut(ScanProgress),
+    mut read_dir: impl FnMut(&Path) -> io::Result<ReadDir>,
+) -> Result<ScanReport> {
     let Some(root) = lib.roots()?.into_iter().find(|r| r.id == root_id) else {
         anyhow::bail!("folder {root_id} isn't in the library");
     };
-    if !root.path.is_dir() {
+    let online = match fs::metadata(&root.path) {
+        Ok(meta) => meta.is_dir(),
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(err) => {
+            warn_unobservable(&root.path, &err);
+            return Ok(ScanReport::default());
+        }
+    };
+    if !online {
         // An unplugged drive: keep everything, just hide it.
         lib.set_root_online(root_id, false)?;
         return Ok(ScanReport {
@@ -68,10 +87,17 @@ pub fn scan_root(
             ..Default::default()
         });
     }
+    let mut root_entries = match read_dir(&root.path) {
+        Ok(entries) => Some(entries),
+        Err(err) => {
+            warn_unobservable(&root.path, &err);
+            return Ok(ScanReport::default());
+        }
+    };
     if !root.online {
         lib.set_root_online(root_id, true)?;
     }
-    let known = lib.known_files(root_id)?;
+    let known = lib.known_files_snapshot(root_id)?;
     let mut new = Vec::new();
     let mut changed = Vec::new();
     let mut seen = Vec::new();
@@ -101,22 +127,38 @@ pub fn scan_root(
     };
 
     let mut tree = Tree::new();
+    let mut blocked = HashSet::new();
+    let mut skip = |path: &Path, err: &io::Error| -> Result<()> {
+        if blocked.insert(relative(path, &root.path)?) {
+            warn_unobservable(path, err);
+        }
+        Ok(())
+    };
     // Folders reached through a link, so a link that points back up doesn't
     // walk the same files forever.
     let real_root = root
         .path
         .canonicalize()
         .unwrap_or_else(|_| root.path.clone());
-    let mut linked: HashSet<std::path::PathBuf> = HashSet::new();
+    let mut linked: HashSet<PathBuf> = HashSet::new();
     let mut stack = vec![root.path.clone()];
     while let Some(dir) = stack.pop() {
-        // A partial walk cannot tell a missing sample from an unreadable folder.
-        // Do not reconcile deletions or repack this root if the walk fails.
-        let entries = std::fs::read_dir(&dir)
-            .with_context(|| format!("could not read sample folder {}", dir.display()))?;
+        let entries = match root_entries.take().map_or_else(|| read_dir(&dir), Ok) {
+            Ok(entries) => entries,
+            Err(err) => {
+                skip(&dir, &err)?;
+                continue;
+            }
+        };
         for entry in entries {
-            let entry =
-                entry.with_context(|| format!("could not read an entry in {}", dir.display()))?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    // The OS hasn't told us which entry it couldn't read.
+                    skip(&dir, &err)?;
+                    continue;
+                }
+            };
             let name = entry.file_name();
             // The database stores UTF-8 paths. A lossy name can alias another file.
             let Some(name) = name.to_str() else {
@@ -128,56 +170,53 @@ pub fn scan_root(
             let path = entry.path();
             let ft = match entry.file_type() {
                 Ok(ft) => ft,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
                 Err(err) => {
-                    return Err(err).with_context(|| format!("could not read {}", path.display()));
+                    skip(&path, &err)?;
+                    continue;
                 }
             };
             if ft.is_dir() {
                 stack.push(path);
                 continue;
             }
-            if ft.is_symlink() && path.is_dir() {
-                // A link to a folder somewhere else, as people use to keep
-                // packs on another drive. Links into the library itself
-                // would only find the same files twice.
-                if let Ok(real) = path.canonicalize()
-                    && !real.starts_with(&real_root)
-                    && linked.insert(real)
-                {
-                    stack.push(path);
-                }
-                continue;
-            }
             if !ft.is_file() && !ft.is_symlink() {
                 continue;
             }
-            if !is_audio(&path) && !is_image(&path) {
+            if !ft.is_symlink() && !is_audio(&path) && !is_image(&path) {
                 continue;
             }
-            let rel = path
-                .strip_prefix(&root.path)?
-                .to_str()
-                .context("sample path is not UTF-8")?;
-            #[cfg(windows)]
-            let rel = rel.replace('\\', "/");
-            #[cfg(not(windows))]
-            let rel = rel.to_owned();
             let metadata = if ft.is_symlink() {
-                std::fs::metadata(&path)
+                fs::metadata(&path)
             } else {
                 entry.metadata()
             };
             let meta = match metadata {
                 Ok(meta) => meta,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
                 Err(err) => {
-                    return Err(err).with_context(|| format!("could not read {}", path.display()));
+                    skip(&path, &err)?;
+                    continue;
                 }
             };
-            if !meta.is_file() {
+            if ft.is_symlink() && meta.is_dir() {
+                // Keep following external pack directories, but don't revisit
+                // a directory through another link or re-enter the root.
+                match path.canonicalize() {
+                    Ok(real) => {
+                        if !real.starts_with(&real_root) && linked.insert(real) {
+                            stack.push(path);
+                        }
+                    }
+                    Err(err) if err.kind() != ErrorKind::NotFound => skip(&path, &err)?,
+                    Err(_) => {}
+                }
                 continue;
             }
+            if !meta.is_file() || (!is_audio(&path) && !is_image(&path)) {
+                continue;
+            }
+            let rel = relative(&path, &root.path)?;
             if !is_audio(&path) {
                 if is_image(&path) {
                     tree.add_image(rel.rsplit_once('/').map_or("", |(d, _)| d));
@@ -193,11 +232,11 @@ pub fn scan_root(
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs() as i64);
             match known.get(&rel) {
-                Some(&(id, s, m)) if s == size && m == mtime => seen.push(id),
-                Some(&(id, _, _)) => {
+                Some(file) if file.size == size && file.mtime == mtime => seen.push(file.id),
+                Some(file) => {
                     let fingerprint = fingerprint(&path, size).unwrap_or_default();
                     changed.push((
-                        id,
+                        file.id,
                         NewFile {
                             rel_path: rel,
                             size,
@@ -242,10 +281,26 @@ pub fn scan_root(
         found,
         added: added.len(),
     });
-    // Only now that every folder is known can packs be told apart from the
-    // folders that hold them.
-    let repacked = lib.set_packs(root_id, &root.name, &tree.packs())?;
-    let (gone, moved_late) = lib.finish_scan(root_id, &root.name, &seen, &added)?;
+    let mut unobservable = Vec::new();
+    if !blocked.is_empty() {
+        let observed: HashSet<_> = seen.iter().copied().collect();
+        for (rel, file) in &known {
+            if !observed.contains(&file.id) && blocked_path(rel, &blocked) {
+                unobservable.push(file.id);
+                // Keep the last known pack structure for unobservable samples.
+                if !file.missing {
+                    tree.add_audio(rel.rsplit_once('/').map_or("", |(folder, _)| folder));
+                }
+            }
+        }
+    }
+    let mut packs = tree.packs();
+    if !blocked.is_empty() {
+        packs.retain(|folder, _| !blocked_path(folder, &blocked));
+    }
+    let repacked = lib.set_packs(root_id, &root.name, &packs)?;
+    let (gone, moved_late) =
+        lib.finish_scan_preserving(root_id, &root.name, &seen, &added, &unobservable)?;
     Ok(ScanReport {
         found,
         added: added.len() - moved_late,
@@ -255,6 +310,33 @@ pub fn scan_root(
         offline: false,
         repacked,
     })
+}
+
+fn relative(path: &Path, root: &Path) -> Result<String> {
+    let rel = path
+        .strip_prefix(root)?
+        .to_str()
+        .context("sample path is not UTF-8")?;
+    #[cfg(windows)]
+    return Ok(rel.replace('\\', "/"));
+    #[cfg(not(windows))]
+    Ok(rel.to_owned())
+}
+
+fn blocked_path(mut rel: &str, blocked: &HashSet<String>) -> bool {
+    loop {
+        if blocked.contains(rel) {
+            return true;
+        }
+        if rel.is_empty() {
+            return false;
+        }
+        rel = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+    }
+}
+
+fn warn_unobservable(path: &Path, err: &io::Error) {
+    eprintln!("warning: skipping unreadable sample path {:?}: {err}", path);
 }
 
 /// A quick identity for a file's contents: its size and a hash of its first
@@ -376,6 +458,71 @@ mod tests {
             })
             .unwrap();
         assert_eq!(nebula.len(), 3);
+    }
+
+    #[test]
+    fn unreadable_subtree_does_not_stop_or_erase_the_rest_of_a_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("Locked Pack");
+        let sibling = dir.path().join("Locked Pack Extras");
+        let new_pack = dir.path().join("New Kit");
+        for p in [&locked, &sibling, &new_pack] {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(locked.join("Previously Missing.wav"), b"sample 1").unwrap();
+        fs::write(locked.join("Previously Seen.wav"), b"sample 2").unwrap();
+        fs::write(sibling.join("Deleted.wav"), b"sample 3").unwrap();
+        let mut lib = Library::in_memory().unwrap();
+        let root = lib.add_root(dir.path()).unwrap();
+        scan_root(&mut lib, root, &mut |_| {}).unwrap();
+        fs::remove_file(locked.join("Previously Missing.wav")).unwrap();
+        assert_eq!(scan_root(&mut lib, root, &mut |_| {}).unwrap().gone, 1);
+
+        fs::remove_file(locked.join("Previously Seen.wav")).unwrap();
+        fs::remove_file(sibling.join("Deleted.wav")).unwrap();
+        fs::write(new_pack.join("New Sound.wav"), b"sample 4").unwrap();
+        // Inject the same error as read_dir on a denied folder, even on CI
+        // runners where chmod can't make a directory unreadable.
+        let locked = locked.canonicalize().unwrap();
+        let partial = scan_root_with(&mut lib, root, &mut |_| {}, |p| {
+            if p == locked {
+                Err(ErrorKind::PermissionDenied.into())
+            } else {
+                fs::read_dir(p)
+            }
+        })
+        .unwrap();
+        assert_eq!((partial.found, partial.added, partial.gone), (1, 1, 1));
+        let rows = lib.query(&Query::default()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|r| r.name == "Previously Seen" && r.pack == "Locked Pack")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.name == "New Sound" && r.pack == "New Kit")
+        );
+
+        // Once readable again, the retained row really is gone.
+        assert_eq!(scan_root(&mut lib, root, &mut |_| {}).unwrap().gone, 1);
+        assert_eq!(lib.query(&Query::default()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unreadable_root_leaves_the_existing_library_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Sample.wav"), b"sample").unwrap();
+        let mut lib = Library::in_memory().unwrap();
+        let root = lib.add_root(dir.path()).unwrap();
+        scan_root(&mut lib, root, &mut |_| {}).unwrap();
+        let before = lib.query(&Query::default()).unwrap();
+        let partial = scan_root_with(&mut lib, root, &mut |_| {}, |_| {
+            Err(ErrorKind::PermissionDenied.into())
+        })
+        .unwrap();
+        assert_eq!(partial, ScanReport::default());
+        assert_eq!(lib.query(&Query::default()).unwrap(), before);
     }
 
     #[cfg(unix)]
