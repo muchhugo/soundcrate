@@ -47,9 +47,9 @@ judgment. **Project decisions** are choices made for Soundcrate.
 | Format | `cargo fmt --all --check` | rustfmt | Passed locally on Linux at `c40968a`; CI job `lint` |
 | Lints | `cargo clippy --locked --workspace --all-targets -- -D warnings` | clippy | Passed locally on Linux at `c40968a` (`ort-dynamic`); CI job `lint` |
 | Engine tests | `cargo test --locked -p soundcrate_core` | `core/` | 46 passed, 2 ignored (need the model) locally (`ort-dynamic`); CI job `core` on all three systems |
-| App tests | `cargo test --locked -p soundcrate-desktop` | `desktop/` | 2 passed locally (every string and label in three languages) |
+| App tests | `cargo test --locked -p soundcrate-desktop` | `desktop/` | 6 passed locally (every string and label in three languages, the model download's checks) |
 | App | `cargo run -p soundcrate-desktop -- <folder>` | `desktop/` | Driven by hand under Xvfb on Linux with test samples; CI job `app` runs it with the real model until every sound is analysed and embedded; CI smoke test opens it on all three systems |
-| Mac app | `scripts/mac-app.sh` | `scripts/` | Runs in CI only (universal, ad-hoc signed) |
+| Mac app | `scripts/mac-app.sh` | `scripts/` | Runs in CI only (Apple silicon, ad-hoc signed) |
 | Export model | `python models/export_clap.py --out build/clap_audio.onnx` | `models/` | Runs in CI job `clap` with the real weights |
 | Compare with Python | `cargo run --release -p soundcrate_core --bin soundcrate -- embed ...` then `python models/reference.py ...` | `.github/workflows/ci.yml` | CI job `clap`: minimum cosine 1.000000 over 10 files |
 | Publish a release | Actions > Release > Run workflow, version as in `Cargo.toml` | `.github/workflows/release.yml` | GitHub release with the Mac and Windows zips, the model files and `SHA256SUMS` |
@@ -78,8 +78,9 @@ guess. A new dependency needs a reason: fit, license, maintenance and size.
   English.
 - Commit descriptions and PR titles and bodies in Brazilian Portuguese; commit
   types and scopes in English.
-- The window's text is Brazilian Portuguese in phase 0. Which languages the app
-  ships in is still open.
+- The window's text is in Portuguese, English and Spanish, in
+  `desktop/src/i18n.rs`, and follows the system language. A new string needs
+  all three; the app tests check that none is missing.
 - README, CONTRIBUTING and SECURITY have an English file and a `.pt-BR.md` copy.
 
 **Required, Rust:** follow rustfmt and the Rust API naming guidelines:
@@ -160,6 +161,9 @@ English-named branch and a PR. Never force push.
 | `docs/engineering/DEVELOPMENT-STANDARDS.md` | This file |
 | `docs/engineering/DOMAIN-GLOSSARY.md` | The words the code uses |
 | `docs/phase0.md` | Phase 0 results and the stack decision |
+| `docs/testing.md` | What was checked for 0.1.0 and what needs a real computer |
+| `.github/release-notes/` | The notes for each release, read by the Release workflow |
+| `models/MODEL.md` | The model, its license and how it is exported |
 | `AGENTS.md` | Short entry point for coding agents |
 
 ## Local differences from upstream

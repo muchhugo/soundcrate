@@ -5,8 +5,8 @@ Português: [CONTRIBUTING.pt-BR.md](CONTRIBUTING.pt-BR.md)
 Thanks for wanting to help. This guide explains how the project is built, how
 to build it and how to send a change.
 
-Soundcrate is in phase 0: small technical tests before the real app. Expect
-things to move.
+Soundcrate is at 0.1.0, the first complete build for testing. Expect things
+to move.
 
 ## Issues
 
@@ -19,12 +19,17 @@ You can write in English, Portuguese or Spanish.
 ## How the project is built
 
 - **Engine in Rust** (`core/`): reads audio files (WAV, AIFF, FLAC, MP3, OGG,
-  M4A), resamples them and runs the CLAP model through ONNX Runtime to get one
-  vector per sound. Sounds with close vectors sound alike. It knows nothing
-  about screens. `soundcrate embed` and `soundcrate similar` are its command
-  line.
-- **Window in GPUI** (`desktop/`): lists a folder, plays a sample on click and
-  drags it into Ableton Live, FL Studio or any app that takes files. It uses
+  M4A), measures BPM, key and loudness, reads instrument, BPM and key from
+  file names, keeps the library in SQLite with full-text search, scans and
+  watches folders, and runs the CLAP model through ONNX Runtime to get one
+  vector per sound. Sounds with close vectors sound alike, which drives similar
+  sounds, phrase search and label suggestions. It also changes pitch and tempo
+  for the project-key copy. It knows nothing about screens. `soundcrate embed`,
+  `similar`, `text` and `search` are its command line for tests.
+- **App in GPUI** (`desktop/`): the library with search and filters, playback
+  with the waveform, similar sounds, collections and favorites, settings, the
+  first-start model download, and dragging into Ableton Live, FL Studio or any
+  app that takes files. Its text is in Portuguese, English and Spanish. It uses
   the engine as a Rust library.
 - **Model scripts in Python** (`models/`): export `laion/larger_clap_music` to
   ONNX and check that Rust gives the same vectors as the original. Only for
@@ -53,8 +58,8 @@ your `libonnxruntime`.
 cargo run -p soundcrate-desktop -- ~/Samples
 ```
 
-- **Mac:** Xcode command line tools. `scripts/mac-app.sh` makes a universal
-  `Soundcrate.app` in `build/`.
+- **Mac:** Xcode command line tools. `scripts/mac-app.sh` makes
+  `Soundcrate.app` for Apple silicon in `build/`.
 - **Windows:** Visual Studio Build Tools with "Desktop development with C++".
 - **Linux** (Ubuntu and Debian names):
   ```bash
@@ -83,6 +88,7 @@ cargo run --release -p soundcrate_core --bin soundcrate -- embed --model build/c
    cargo fmt --all --check
    cargo clippy --locked --workspace --all-targets -- -D warnings
    cargo test --locked -p soundcrate_core
+   cargo test --locked -p soundcrate-desktop
    ```
 3. Soundcrate only reads your samples. A change must never write, move or
    delete them.
@@ -94,8 +100,11 @@ cargo run --release -p soundcrate_core --bin soundcrate -- embed --model build/c
    per commit. Example: `feat(core): ler arquivos AIFF`.
 7. In the pull request, say what changes for people using the app and where you
    tested it.
+8. New text in the window goes in `desktop/src/i18n.rs` in all three languages.
 
 GitHub Actions runs the engine tests on Mac, Windows and Linux, checks
 formatting and lints, exports the real model and compares Rust with Python,
-and builds and opens the window on all three systems. The test builds of the
-window are kept as downloads on each run.
+runs the app with the real model on a folder of test sounds, and builds and
+opens the window on all three systems. The test builds of the app are kept as
+downloads on each run. Releases are published only by the Release workflow
+(`.github/workflows/release.yml`), which the maintainer starts.
