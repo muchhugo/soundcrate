@@ -51,6 +51,35 @@ impl Lang {
 /// (key, Portuguese, English, Spanish)
 const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("library", "Biblioteca", "Library", "Biblioteca"),
+    ("explore", "Explorar", "Explore", "Explorar"),
+    ("sounds", "Sons", "Sounds", "Sonidos"),
+    ("packs", "Packs", "Packs", "Packs"),
+    (
+        "your_library",
+        "Sua biblioteca",
+        "Your library",
+        "Tu biblioteca",
+    ),
+    ("filters", "Filtros", "Filters", "Filtros"),
+    ("instruments", "Instrumentos", "Instruments", "Instrumentos"),
+    ("genres", "Gêneros", "Genres", "Géneros"),
+    ("clear", "Limpar", "Clear", "Borrar"),
+    ("back", "Voltar", "Back", "Atrás"),
+    ("forward", "Avançar", "Forward", "Adelante"),
+    ("pack", "Pack", "Pack", "Pack"),
+    ("play", "Tocar", "Play", "Reproducir"),
+    (
+        "packs_hint",
+        "Cada pasta da sua biblioteca vira um pack. A capa é a imagem que veio junto.",
+        "Each folder in your library is a pack. The cover is the image that came with it.",
+        "Cada carpeta de tu biblioteca es un pack. La portada es la imagen que venía con él.",
+    ),
+    (
+        "no_packs",
+        "Nenhum pack com esse nome.",
+        "No pack by that name.",
+        "Ningún pack con ese nombre.",
+    ),
     (
         "all_samples",
         "Todos os samples",
@@ -119,12 +148,6 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("major", "maior", "major", "mayor"),
     ("any", "Qualquer", "Any", "Cualquiera"),
     (
-        "more_filters",
-        "Mais filtros",
-        "More filters",
-        "Más filtros",
-    ),
-    (
         "clear_filters",
         "Limpar filtros",
         "Clear filters",
@@ -142,6 +165,7 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("col_len", "Duração", "Length", "Duración"),
     ("col_bpm_key", "BPM e tom", "BPM and key", "BPM y tono"),
     ("loop", "Loop", "Loop", "Loop"),
+    ("one_shot", "One shot", "One shot", "One shot"),
     ("oneshot", "One shot", "One shot", "One shot"),
     (
         "similar",
@@ -333,6 +357,7 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
         "Arrastra sobre la onda para elegir un fragmento.",
     ),
     ("samples", "samples", "samples", "samples"),
+    ("sample", "sample", "sample", "sample"),
     ("found", "encontrados", "found", "encontrados"),
     (
         "scanning",
@@ -542,6 +567,19 @@ mod tests {
             .chain(soundcrate_core::tags::GENRES)
         {
             assert!(LABELS.iter().any(|l| l.0 == *id), "{id}");
+        }
+    }
+
+    #[test]
+    fn every_key_the_app_uses_exists() {
+        // A missing key shows "…" on screen, so catch it here.
+        for src in [include_str!("view.rs"), include_str!("main.rs")] {
+            for marker in ["t(lang, \"", "t(self.lang, \"", "t(this.lang, \""] {
+                for part in src.split(marker).skip(1) {
+                    let key = part.split('"').next().unwrap();
+                    assert!(STRINGS.iter().any(|s| s.0 == key), "missing string {key}");
+                }
+            }
         }
     }
 }

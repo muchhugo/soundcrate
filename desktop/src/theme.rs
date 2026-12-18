@@ -36,7 +36,6 @@ pub const AI: u32 = 0x8fd43a;
 pub const AI_SOFT: u32 = 0x8fd43a22;
 /// Labels the user set (the crate's light wood).
 pub const USER: u32 = 0xf7c27e;
-pub const STAR: u32 = 0xedb93b;
 
 /// The waveform before and after the play head.
 pub const WAVE: u32 = 0x6e665a;
@@ -45,3 +44,13 @@ pub const PLAYHEAD: u32 = 0xf2e9da;
 
 /// Dims the app behind a dialog.
 pub const OVERLAY: u32 = 0x00000099;
+
+/// Flat colours for packs without a cover, with the text colour on each.
+pub const COVERS: [(u32, u32); 6] = [
+    (0xa8542a, 0xf2e9da),
+    (0x6b7a35, 0xf2e9da),
+    (0xc99a2e, 0x1c1a17),
+    (0x8a5a44, 0xf2e9da),
+    (0x4f6b3a, 0xf2e9da),
+    (0xd9cbb3, 0x1c1a17),
+];

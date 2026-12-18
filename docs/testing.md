@@ -44,5 +44,8 @@ computer with a real sample library and a DAW.
   left, Applications on the right), Open Anyway in Privacy & Security, and the
   Windows setup pages with the crate pictures, in English, Portuguese and
   Spanish. Uninstalling on Windows asks before deleting the library and model.
+- **Pack covers on real libraries**: packs from Splice, Loopmasters and
+  others name their artwork in many ways. Check that the right image shows
+  and that big images don't slow the grid.
 - **Mac permissions**: macOS asks before an app reads Desktop, Documents or
   Downloads. Allow it when it asks.

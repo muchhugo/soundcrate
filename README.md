@@ -29,8 +29,14 @@ on click and lets you drag them straight into your DAW.
 - **Suggests labels**: sounds with no name to go by get an instrument and
   genre from their nearest labelled neighbours, marked as a suggestion with
   how sure it is. Every label can be corrected, and corrections win.
-- **Browse**: search, filters (type, instrument, genre, BPM, key and
-  compatible keys), favorites, collections, recent, duplicates.
+- **Browse**: a screen laid out like Splice's, with a sidebar, a list of
+  sounds with a short waveform on each row, and a filter panel (type, BPM,
+  key and compatible keys, instrument, genre). Back and forward buttons,
+  favorites, collections, recent and duplicates.
+- **Packs**: every first folder in your library is a pack, shown in a grid
+  with its cover. The cover is the image that came with the pack
+  (`cover.jpg`, `artwork.png`, an image named like the pack, or one in an
+  `Artwork` folder); packs without one get their initials on a flat colour.
 - **Preview and drag**: plays on click, with the waveform. Select part of the
   waveform to keep a section, or turn on "In project" to hear and drag a copy
   in your project's key and tempo. Drag any row, or the prepared copy, into
@@ -97,7 +103,7 @@ the audio graph, so the app only decodes, resamples and pads.
   against it. They are only for development; the app does not need Python.
 - `assets/`: the icon and logo. `assets/brand/` has the drawings as SVG and
   `assets/icons/` the app icons built from them by `scripts/make-icons.py`.
-  `assets/fonts/` has the app's typeface.
+  `assets/fonts/` has the app's typeface and `assets/ui/` the window's icons.
 - `packaging/`: the Mac disk image window and the Windows installer script,
   with pictures drawn by `scripts/make-installer-art.py`.
 - `scripts/mac-app.sh` and `scripts/mac-dmg.sh`: pack the macOS app and put

@@ -29,7 +29,14 @@ A link is not a read. Open the files above when the task needs them.
 - The window's colours are in `desktop/src/theme.rs`, taken from the logo
   (ink, paper, crate wood, label green). Flat colours only: no gradients,
   glow, glass effects or purple, electric blue or cyan. Text uses the built-in
-  Soundcrate Sans (`desktop/src/fonts.rs`).
+  Soundcrate Sans (`desktop/src/fonts.rs`). Pack covers without an image use
+  the flat `COVERS` colours there.
+- The bundled font has no symbol glyphs (stars, play, gear). Window icons are
+  16x16 SVGs in `assets/ui/`, built into the app by `desktop/src/assets.rs`
+  and drawn with `svg().path("ui/<name>.svg")`; add new ones to its list.
+- A pack is the first folder under a library folder. `core/src/covers.rs`
+  picks its cover; `desktop/src/covers.rs` keeps square thumbnails in the
+  data folder's `covers/`. Never write into the pack folder.
 - On macOS GPUI draws no text unless `gpui_platform` has the `font-kit`
   feature. `soundcrate-desktop --check-text` exits with 1 when the app can't
   draw text; CI runs it on every system and on the packaged apps.

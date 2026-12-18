@@ -29,8 +29,14 @@ arrastar direto pra DAW.
 - **Sugere rótulos**: som sem nome que ajude ganha instrumento e gênero pelos
   vizinhos que já têm rótulo, marcado como sugestão com a confiança. Tudo dá
   pra corrigir, e a sua correção vale mais.
-- **Navegar**: busca, filtros (tipo, instrumento, gênero, BPM, tom e tons
-  compatíveis), favoritos, coleções, recentes e duplicados.
+- **Navegar**: uma tela no jeito do Splice, com barra lateral, lista de sons
+  com uma onda curta em cada linha e painel de filtros (tipo, BPM, tom e tons
+  compatíveis, instrumento, gênero). Botões de voltar e avançar, favoritos,
+  coleções, recentes e duplicados.
+- **Packs**: cada primeira pasta da sua biblioteca vira um pack, mostrado numa
+  grade com a capa. A capa é a imagem que veio com o pack (`cover.jpg`,
+  `artwork.png`, uma imagem com o nome do pack ou uma numa pasta `Artwork`);
+  pack sem capa ganha as iniciais numa cor lisa.
 - **Ouvir e arrastar**: toca no clique, com a forma de onda. Selecione um
   pedaço da onda pra ficar só com o trecho, ou ligue "No projeto" pra ouvir e
   arrastar uma cópia no tom e BPM do seu projeto. Arraste qualquer linha, ou a
@@ -99,7 +105,7 @@ então o app só decodifica, reamostra e completa o tamanho.
   do Rust. São só pra desenvolvimento; o app não precisa de Python.
 - `assets/`: o ícone e o logo. `assets/brand/` tem os desenhos em SVG e
   `assets/icons/` os ícones do app, gerados por `scripts/make-icons.py`.
-  `assets/fonts/` tem a fonte do app.
+  `assets/fonts/` tem a fonte do app e `assets/ui/` os ícones da janela.
 - `packaging/`: a janela da imagem de disco do Mac e o script do instalador do
   Windows, com as imagens feitas por `scripts/make-installer-art.py`.
 - `scripts/mac-app.sh` e `scripts/mac-dmg.sh`: empacotam o app do Mac e põem

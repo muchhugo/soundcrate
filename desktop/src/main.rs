@@ -7,6 +7,8 @@
 //! the rows it shows, reads them again in the background whenever the search,
 //! the filters or the library change, and leaves all slow work to [`engine`].
 
+mod assets;
+mod covers;
 mod download;
 mod drag_out;
 mod engine;
@@ -32,7 +34,7 @@ use gpui::{
 };
 
 use soundcrate_core::audio::{self, PlanarAudio};
-use soundcrate_core::db::{Collection, Library, Query, Root, Row, Sort, Stats};
+use soundcrate_core::db::{Collection, Library, Pack, Query, Root, Row, Sort, Stats};
 use soundcrate_core::similar::VectorIndex;
 use soundcrate_core::stretch;
 use soundcrate_core::tags::Kind;
@@ -60,10 +62,17 @@ actions!(
     ]
 );
 
-/// What the sidebar has selected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The page the window shows, picked in the sidebar or by opening a pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
     All,
+    /// The grid of pack covers.
+    Packs,
+    /// One pack's samples.
+    Pack {
+        root: i64,
+        name: SharedString,
+    },
     Favorites,
     Recent,
     Duplicates,
@@ -102,6 +111,23 @@ pub struct Browser {
     pub instruments: Vec<(String, i64)>,
     pub genres: Vec<(String, i64)>,
     pub place: Place,
+    /// Pages to go back and forward to.
+    pub back: Vec<Place>,
+    pub forward: Vec<Place>,
+    pub packs: Vec<Pack>,
+    /// Each pack's cover thumbnail, once looked for.
+    pub covers: HashMap<covers::PackKey, Option<PathBuf>>,
+    covers_busy: bool,
+    /// Short waveforms for the rows on screen, by sample.
+    pub mini_waves: HashMap<i64, Option<Vec<f32>>>,
+    pub filter_panel: bool,
+    /// The window is too narrow for the filters beside the list, so they
+    /// open over it instead, and the rows drop their short waveform.
+    pub narrow: bool,
+    /// The filters are open over the list in a narrow window.
+    pub filter_overlay: bool,
+    /// Minor or major, for the next key picked in the filters.
+    pub key_minor: bool,
     pub query: Query,
     pub mode: Mode,
     pub rows: Vec<Row>,
@@ -113,7 +139,6 @@ pub struct Browser {
     pub(crate) press: Option<(usize, Point<Pixels>)>,
     pub search: Entity<TextInput>,
     pub phrase_mode: bool,
-    pub more_filters: bool,
     pub settings_open: bool,
     pub bpm_input: Entity<TextInput>,
     pub collection_input: Option<Entity<TextInput>>,
@@ -198,6 +223,16 @@ impl Browser {
             instruments: Vec::new(),
             genres: Vec::new(),
             place: Place::All,
+            back: Vec::new(),
+            forward: Vec::new(),
+            packs: Vec::new(),
+            covers: HashMap::new(),
+            covers_busy: false,
+            mini_waves: HashMap::new(),
+            filter_panel: true,
+            narrow: false,
+            filter_overlay: false,
+            key_minor: true,
             query: Query::default(),
             mode: Mode::Normal,
             rows: Vec::new(),
@@ -209,7 +244,6 @@ impl Browser {
             press: None,
             search,
             phrase_mode: false,
-            more_filters: false,
             settings_open: false,
             bpm_input,
             collection_input: None,
@@ -235,6 +269,7 @@ impl Browser {
             reload_pending: false,
         };
         this.refresh_sidebar();
+        this.find_covers(cx);
         this.load_index(cx);
         this.reload(cx);
         window.focus(&this.focus, cx);
@@ -341,6 +376,9 @@ impl Browser {
         if reload {
             self.reload_pending = true;
         }
+        if reload {
+            self.find_covers(cx);
+        }
         if self.reload_pending && self.last_reload.elapsed() > Duration::from_secs(3) {
             self.reload(cx);
         }
@@ -354,6 +392,73 @@ impl Browser {
         self.collections = self.lib.collections().unwrap_or_default();
         self.instruments = self.lib.facet("instrument").unwrap_or_default();
         self.genres = self.lib.facet("genre").unwrap_or_default();
+        self.packs = self.lib.packs().unwrap_or_default();
+    }
+
+    /// Looks for the covers of packs that haven't been looked at yet, in the
+    /// background.
+    fn find_covers(&mut self, cx: &mut Context<Self>) {
+        if self.covers_busy {
+            return;
+        }
+        let todo: Vec<Pack> = self
+            .packs
+            .iter()
+            .filter(|p| !self.covers.contains_key(&covers::key(p)))
+            .cloned()
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        self.covers_busy = true;
+        let task = cx.background_spawn(async move { covers::pack_covers(&todo) });
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            this.update(cx, |this, cx| {
+                this.covers.extend(found);
+                this.covers_busy = false;
+                // Packs that showed up meanwhile.
+                this.find_covers(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The cover of the pack a sample is in.
+    pub fn cover_of(&self, root: i64, pack: &str) -> Option<&PathBuf> {
+        self.covers.get(&(root, pack.to_string()))?.as_ref()
+    }
+
+    /// Reads the short waveforms of these rows if they aren't read yet.
+    pub fn load_mini_waves(&mut self, range: std::ops::Range<usize>) {
+        const BARS: usize = 64;
+        for ix in range {
+            let Some(id) = self.rows.get(ix).map(|r| r.id) else {
+                break;
+            };
+            if self.mini_waves.contains_key(&id) {
+                continue;
+            }
+            let wave = self.lib.waveform(id).ok().flatten().map(|peaks| {
+                let n = peaks.len();
+                if n == 0 {
+                    return Vec::new();
+                }
+                (0..BARS)
+                    .map(|b| {
+                        let a = b * n / BARS;
+                        let z = ((b + 1) * n / BARS).clamp(a + 1, n);
+                        peaks[a..z]
+                            .iter()
+                            .map(|(lo, hi)| lo.abs().max(hi.abs()))
+                            .fold(0.0f32, f32::max)
+                    })
+                    .collect()
+            });
+            self.mini_waves.insert(id, wave);
+        }
     }
 
     fn load_index(&mut self, cx: &mut Context<Self>) {
@@ -397,16 +502,22 @@ impl Browser {
         let generation = self.generation;
         let db = self.db_path.clone();
         let mut q = self.query.clone();
-        let place = self.place;
-        match place {
+        // Waveforms missing last time may be there now.
+        self.mini_waves.retain(|_, w| w.is_some());
+        let place = self.place.clone();
+        match &place {
             Place::Favorites => q.favorites = true,
             Place::Recent => {
                 q.sort = Sort::Recent;
                 q.limit = Some(500);
             }
-            Place::Root(id) => q.root = Some(id),
-            Place::Collection(id) => q.collection = Some(id),
-            Place::All | Place::Duplicates => {}
+            Place::Root(id) => q.root = Some(*id),
+            Place::Collection(id) => q.collection = Some(*id),
+            Place::Pack { root, name } => {
+                q.root = Some(*root);
+                q.pack = Some(name.to_string());
+            }
+            Place::All | Place::Packs | Place::Duplicates => {}
         }
         let vector: Option<Vec<f32>> = match &self.mode {
             Mode::Normal => None,
@@ -528,15 +639,71 @@ impl Browser {
     }
 
     pub fn set_place(&mut self, place: Place, cx: &mut Context<Self>) {
-        self.place = place;
+        if place != self.place {
+            let old = std::mem::replace(&mut self.place, place);
+            self.back.push(old);
+            self.forward.clear();
+        }
+        self.show_place(cx);
+    }
+
+    fn show_place(&mut self, cx: &mut Context<Self>) {
         self.mode = Mode::Normal;
         self.settings_open = false;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.reload(cx);
+    }
+
+    pub fn go_back(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.back.pop() {
+            let old = std::mem::replace(&mut self.place, p);
+            self.forward.push(old);
+            self.show_place(cx);
+        }
+    }
+
+    pub fn go_forward(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.forward.pop() {
+            let old = std::mem::replace(&mut self.place, p);
+            self.back.push(old);
+            self.show_place(cx);
+        }
+    }
+
+    pub fn open_pack(&mut self, root: i64, name: &str, cx: &mut Context<Self>) {
+        self.set_place(
+            Place::Pack {
+                root,
+                name: name.to_string().into(),
+            },
+            cx,
+        );
+    }
+
+    /// The pack the window shows, when it shows one.
+    pub fn open_pack_info(&self) -> Option<&Pack> {
+        match &self.place {
+            Place::Pack { root, name } => self
+                .packs
+                .iter()
+                .find(|p| p.root_id == *root && p.name == name.as_ref()),
+            _ => None,
+        }
     }
 
     pub fn update_query(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Query)) {
         f(&mut self.query);
         self.reload(cx);
+    }
+
+    pub fn set_key_minor(&mut self, minor: bool, cx: &mut Context<Self>) {
+        self.key_minor = minor;
+        if let Some(k) = self.query.key.as_mut() {
+            k.1 = minor;
+            self.reload(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub fn clear_filters(&mut self, cx: &mut Context<Self>) {
@@ -951,6 +1118,8 @@ impl Browser {
         let _ = self.lib.delete_collection(id);
         if self.place == Place::Collection(id) {
             self.place = Place::All;
+            self.back.clear();
+            self.forward.clear();
             self.reload(cx);
         }
         self.refresh_sidebar();
@@ -993,8 +1162,12 @@ impl Browser {
 
     pub fn remove_root(&mut self, id: i64, cx: &mut Context<Self>) {
         let _ = self.lib.remove_root(id);
-        if self.place == Place::Root(id) {
+        if self.place == Place::Root(id)
+            || matches!(self.place, Place::Pack { root, .. } if root == id)
+        {
             self.place = Place::All;
+            self.back.clear();
+            self.forward.clear();
         }
         self.refresh_sidebar();
         self.reload(cx);
@@ -1270,57 +1443,59 @@ fn main() {
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .collect();
-    gpui_platform::application().run(move |cx: &mut App| {
-        if let Err(e) = fonts::load(cx) {
-            eprintln!("could not load the app's typeface: {e:#}");
-        }
-        if check_text {
-            match fonts::check(cx) {
-                Ok(()) => {
-                    println!("text: ok");
-                    std::process::exit(0);
-                }
-                Err(e) => {
-                    eprintln!("text: {e}");
-                    std::process::exit(1);
+    gpui_platform::application()
+        .with_assets(assets::Assets)
+        .run(move |cx: &mut App| {
+            if let Err(e) = fonts::load(cx) {
+                eprintln!("could not load the app's typeface: {e:#}");
+            }
+            if check_text {
+                match fonts::check(cx) {
+                    Ok(()) => {
+                        println!("text: ok");
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        eprintln!("text: {e}");
+                        std::process::exit(1);
+                    }
                 }
             }
-        }
-        bind_keys(cx);
-        let bounds = Bounds::centered(None, size(px(1240.0), px(800.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Soundcrate".into()),
+            bind_keys(cx);
+            let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Soundcrate".into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(900.0), px(560.0))),
+                app_id: Some("soundcrate".into()),
                 ..Default::default()
-            }),
-            window_min_size: Some(size(px(760.0), px(480.0))),
-            app_id: Some("soundcrate".into()),
-            ..Default::default()
-        };
-        cx.open_window(options, move |window, cx| {
-            cx.new(|cx| {
-                let mut browser = Browser::new(window, cx);
-                for folder in &folders {
-                    browser.add_root(folder, cx);
-                }
-                browser
-            })
-        })
-        .detach();
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        cx.activate(true);
-        if smoke {
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(Duration::from_secs(8)).await;
-                cx.update(|cx| cx.quit());
+            };
+            cx.open_window(options, move |window, cx| {
+                cx.new(|cx| {
+                    let mut browser = Browser::new(window, cx);
+                    for folder in &folders {
+                        browser.add_root(folder, cx);
+                    }
+                    browser
+                })
             })
             .detach();
-        }
-    });
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            cx.activate(true);
+            if smoke {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(8)).await;
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
+        });
 }

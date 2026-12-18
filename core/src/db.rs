@@ -128,6 +128,19 @@ pub struct Query {
     pub limit: Option<usize>,
 }
 
+/// A sample pack: the first folder inside a library folder, or the library
+/// folder itself for the files that sit right in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pack {
+    pub root_id: i64,
+    pub name: String,
+    /// Where the pack's files are, to look for its cover.
+    pub dir: PathBuf,
+    pub files: i64,
+    pub loops: i64,
+    pub one_shots: i64,
+}
+
 /// A named list of samples the user made.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Collection {
@@ -595,6 +608,32 @@ impl Library {
         );
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every pack with samples that can be seen, by name.
+    pub fn packs(&self) -> Result<Vec<Pack>> {
+        let mut st = self.conn.prepare(
+            "SELECT f.root_id, f.pack, r.path, max(f.folder <> ''), count(*),
+                    sum(f.kind = 'loop'), sum(f.kind = 'oneshot')
+             FROM files f JOIN roots r ON r.id = f.root_id
+             WHERE f.missing = 0 AND r.online = 1
+             GROUP BY f.root_id, f.pack
+             ORDER BY f.pack COLLATE NOCASE, f.root_id",
+        )?;
+        let rows = st.query_map([], |r| {
+            let name: String = r.get(1)?;
+            let root = PathBuf::from(r.get::<_, String>(2)?);
+            let in_folder: bool = r.get(3)?;
+            Ok(Pack {
+                root_id: r.get(0)?,
+                dir: if in_folder { root.join(&name) } else { root },
+                name,
+                files: r.get(4)?,
+                loops: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                one_shots: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+            })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1295,6 +1334,33 @@ mod tests {
         assert_eq!(funk[0].bpm, Some(130.0));
         assert_eq!(funk[0].kind, Some(Kind::Loop));
         assert_eq!(lib.facet("pack").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn packs_are_the_first_folders() {
+        let (lib, root) = lib_with(&[
+            ("Trap Pack/Kicks/Kick 1.wav", "a"),
+            ("Trap Pack/Loops/Melody 140 BPM.wav", "b"),
+            ("Funk/Snare.wav", "c"),
+            ("loose.wav", "d"),
+        ]);
+        let packs = lib.packs().unwrap();
+        let names: Vec<&str> = packs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Funk", "samples", "Trap Pack"]);
+        let trap = &packs[2];
+        assert_eq!(trap.root_id, root);
+        assert_eq!(trap.dir, Path::new("/samples").join("Trap Pack"));
+        assert_eq!((trap.files, trap.loops), (2, 1));
+        // Files right in the library folder make a pack of their own.
+        assert_eq!(packs[1].dir, Path::new("/samples"));
+        let in_trap = lib
+            .query(&Query {
+                root: Some(root),
+                pack: Some("Trap Pack".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(in_trap.len(), 2);
     }
 
     #[test]

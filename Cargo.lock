@@ -3018,6 +3018,7 @@ dependencies = [
  "qoi",
  "ravif",
  "rayon",
+ "rgb",
  "tiff",
  "zune-core",
  "zune-jpeg",
@@ -5692,12 +5693,14 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "image",
  "notify",
  "raw-window-handle",
  "rodio",
  "sha2",
  "soundcrate_core",
  "sys-locale",
+ "tempfile",
  "ureq",
 ]
 
