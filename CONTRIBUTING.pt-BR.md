@@ -65,8 +65,16 @@ cargo run -p soundcrate-desktop -- ~/Samples
 ```
 
 - **Mac:** as ferramentas de linha de comando do Xcode. `scripts/mac-app.sh`
-  gera o `Soundcrate.app` para Mac com chip Apple em `build/`.
+  gera o `Soundcrate.app` para Mac com chip Apple em `build/`, e
+  `scripts/mac-dmg.sh` põe ele numa imagem de disco (`pip install dmgbuild`
+  pra ter a janela arrumada).
 - **Windows:** Visual Studio Build Tools com "Desenvolvimento para desktop com C++".
+  O instalador é feito com o [Inno Setup 6](https://jrsoftware.org/isinfo.php)
+  a partir de `packaging/windows/soundcrate.iss`; veja `.github/workflows/ci.yml`.
+
+`cargo run -p soundcrate-desktop -- --check-text` confere se o app consegue
+mostrar texto e sai com 1 se não consegue. As cores ficam em
+`desktop/src/theme.rs` e vêm do logo: cores chapadas, sem degradê.
 - **Linux** (nomes do Ubuntu e do Debian):
   ```bash
   sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev \

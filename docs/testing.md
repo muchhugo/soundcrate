@@ -12,6 +12,8 @@ computer with a real sample library and a DAW.
 | CLAP in Rust matches Python, audio and text | CI job `clap` with the real weights |
 | The app adds a folder, analyses and embeds every sound with the real model | CI job `app` on Linux |
 | The app opens on macOS, Windows and Linux | CI job `desktop` smoke test |
+| The app draws text with its built-in typeface on macOS, Windows and Linux | CI job `desktop`, `--check-text`, also on the app inside the Mac disk image and the installed Windows app |
+| The Mac disk image has the app and the Applications link; the Windows installer installs, adds the Start menu entry and uninstalls | CI job `desktop` |
 | First-start model download: progress, SHA-256 check, a bad file thrown away, Try again | A build with the release settings pointed at a local server, under Xvfb |
 | Browsing by hand: list, filters, similar sounds, phrase search, collections, favorites, corrections, keyboard, sections and the project-key copy | Driven under Xvfb on Linux with synthetic samples and a model with random weights, so the rankings were not meaningful |
 
@@ -38,5 +40,9 @@ computer with a real sample library and a DAW.
 - **App icon**: the crate shows in the Dock and Finder on macOS and in the
   taskbar, title bar and Explorer on Windows. The Windows build embeds it in
   the .exe; the Mac app gets it from `Soundcrate.app/Contents/Resources`.
+- **Installers**: the Mac disk image window (background, the app on the
+  left, Applications on the right), Open Anyway in Privacy & Security, and the
+  Windows setup pages with the crate pictures, in English, Portuguese and
+  Spanish. Uninstalling on Windows asks before deleting the library and model.
 - **Mac permissions**: macOS asks before an app reads Desktop, Documents or
   Downloads. Allow it when it asks.

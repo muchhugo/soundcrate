@@ -64,8 +64,15 @@ cargo run -p soundcrate-desktop -- ~/Samples
 ```
 
 - **Mac:** Xcode command line tools. `scripts/mac-app.sh` makes
-  `Soundcrate.app` for Apple silicon in `build/`.
+  `Soundcrate.app` for Apple silicon in `build/`, and `scripts/mac-dmg.sh`
+  puts it in a disk image (`pip install dmgbuild` for the window layout).
 - **Windows:** Visual Studio Build Tools with "Desktop development with C++".
+  The installer is built with [Inno Setup 6](https://jrsoftware.org/isinfo.php)
+  from `packaging/windows/soundcrate.iss`; see `.github/workflows/ci.yml`.
+
+`cargo run -p soundcrate-desktop -- --check-text` checks that the app can draw
+text and exits with 1 if it can't. The colours live in `desktop/src/theme.rs`
+and come from the logo: flat colours, no gradients.
 - **Linux** (Ubuntu and Debian names):
   ```bash
   sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev \

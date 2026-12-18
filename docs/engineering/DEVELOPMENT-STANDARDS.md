@@ -49,10 +49,12 @@ judgment. **Project decisions** are choices made for Soundcrate.
 | Engine tests | `cargo test --locked -p soundcrate_core` | `core/` | 46 passed, 2 ignored (need the model) locally (`ort-dynamic`); CI job `core` on all three systems |
 | App tests | `cargo test --locked -p soundcrate-desktop` | `desktop/` | 6 passed locally (every string and label in three languages, the model download's checks) |
 | App | `cargo run -p soundcrate-desktop -- <folder>` | `desktop/` | Driven by hand under Xvfb on Linux with test samples; CI job `app` runs it with the real model until every sound is analysed and embedded; CI smoke test opens it on all three systems |
-| Mac app | `scripts/mac-app.sh` | `scripts/` | Runs in CI only (Apple silicon, ad-hoc signed) |
+| Text check | `cargo run -p soundcrate-desktop -- --check-text` | `desktop/src/fonts.rs` | Passed locally on Linux under Xvfb; CI job `desktop` on all three systems, the app inside the Mac disk image and the installed Windows app |
+| Mac app and disk image | `scripts/mac-app.sh build && scripts/mac-dmg.sh build` | `scripts/`, `packaging/macos/` | Runs in CI only (Apple silicon, ad-hoc signed); CI mounts the DMG and checks it |
+| Windows installer | `iscc /DAppVersion=<version> packaging\windows\soundcrate.iss` | `packaging/windows/` | Runs in CI only; CI installs, checks and uninstalls it |
 | Export model | `python models/export_clap.py --out build/clap_audio.onnx` | `models/` | Runs in CI job `clap` with the real weights |
 | Compare with Python | `cargo run --release -p soundcrate_core --bin soundcrate -- embed ...` then `python models/reference.py ...` | `.github/workflows/ci.yml` | CI job `clap`: minimum cosine 1.000000 over 10 files |
-| Publish a release | Actions > Release > Run workflow, version as in `Cargo.toml` | `.github/workflows/release.yml` | GitHub release with the Mac and Windows zips, the model files and `SHA256SUMS` |
+| Publish a release | Actions > Release > Run workflow, version as in `Cargo.toml` | `.github/workflows/release.yml` | GitHub release with the Mac DMG, the Windows installer, the model files and `SHA256SUMS` |
 
 ## Simplicity and responsibilities
 

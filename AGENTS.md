@@ -26,6 +26,13 @@ A link is not a read. Open the files above when the task needs them.
   `desktop/src/i18n.rs` in Portuguese, English and Spanish; add all three.
 - Never write, move or delete the user's sample files. The app reads them.
 - Keep `core/` free of UI code; `desktop/` uses it as a library.
+- The window's colours are in `desktop/src/theme.rs`, taken from the logo
+  (ink, paper, crate wood, label green). Flat colours only: no gradients,
+  glow, glass effects or purple, electric blue or cyan. Text uses the built-in
+  Soundcrate Sans (`desktop/src/fonts.rs`).
+- On macOS GPUI draws no text unless `gpui_platform` has the `font-kit`
+  feature. `soundcrate-desktop --check-text` exits with 1 when the app can't
+  draw text; CI runs it on every system and on the packaged apps.
 - Check official docs for the installed versions (`Cargo.lock`): GPUI 0.3.0,
   ort 2.0.0-rc.15, rodio 0.23, symphonia 0.5, rubato 0.16, rusqlite 0.44,
   notify 8, ureq 3, drag 2.2.0.
@@ -45,6 +52,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked -p soundcrate_core
 cargo test --locked -p soundcrate-desktop
 cargo run -p soundcrate-desktop -- <sample folder>
+cargo run -p soundcrate-desktop -- --check-text
 ```
 
 `cargo test -p soundcrate_core` downloads ONNX Runtime at build time. To use a

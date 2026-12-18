@@ -269,6 +269,14 @@ jobs:
           cargo build --release --locked -p soundcrate-desktop
           echo "BIN=target/release/soundcrate-desktop" >> "$GITHUB_ENV"
 
+      # Fails when the app would show no text (on a Mac, a build without the
+      # system's text support draws boxes with no words in them).
+      - name: Text check
+        timeout-minutes: 5
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; else run=""; fi
+          $run "$BIN" --check-text
+
       # Opens the window with the test sounds and fails if it closes on its own.
       - name: Smoke test
         env:
@@ -286,22 +294,60 @@ jobs:
           kill "$pid" || true
           cat smoke.log
 
-      - name: Package (Mac)
+      # The disk image with the "drag to Applications" window, opened and checked.
+      - name: Installer (Mac)
         if: runner.os == 'macOS'
         run: |
-          cd build
-          ditto -c -k --keepParent Soundcrate.app Soundcrate-mac.zip
-      - name: Package (Windows)
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet dmgbuild==1.6.7
+          PATH="$RUNNER_TEMP/venv/bin:$PATH" scripts/mac-dmg.sh build
+          mnt="$RUNNER_TEMP/dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" build/Soundcrate-*.dmg
+          ls -la "$mnt"
+          test -L "$mnt/Applications" || { echo "::error::No Applications link in the disk image"; exit 1; }
+          "$mnt/Soundcrate.app/Contents/MacOS/soundcrate-desktop" --check-text
+          hdiutil detach "$mnt"
+
+      - name: Installer (Windows)
         if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          mkdir -p build
-          cp target/release/soundcrate-desktop.exe build/Soundcrate.exe
-          # ONNX Runtime is linked in, but any DLL that ort copied goes along.
-          cp target/release/*.dll build/ 2>/dev/null || true
-          cd build && 7z a -tzip Soundcrate-windows.zip Soundcrate.exe ./*.dll
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --version=6.4.3 --no-progress -y
+          }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          & $iscc /Qp "/DAppVersion=$version" "/DBinDir=$env:GITHUB_WORKSPACE\target\release" "/DOutDir=$env:GITHUB_WORKSPACE\build" packaging\windows\soundcrate.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Installs for this user, checks the program and the Start menu entry, checks
+      # the installed app shows text, then uninstalls and checks the folder went.
+      - name: Installer test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem build\Soundcrate-*-setup.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/CURRENTUSER','/NORESTART','/TASKS=startmenuicon' -Wait
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Soundcrate'
+          $app = Join-Path $dir 'Soundcrate.exe'
+          if (-not (Test-Path $app)) { throw "Soundcrate.exe was not installed at $app" }
+          $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Soundcrate.lnk'
+          if (-not (Test-Path $shortcut)) { throw "no Start menu entry at $shortcut" }
+          Get-ChildItem $dir | Select-Object Name, Length | Format-Table | Out-String | Write-Host
+          $check = Start-Process $app -ArgumentList '--check-text' -Wait -PassThru
+          if ($check.ExitCode -ne 0) { throw "the installed app can't draw text (exit $($check.ExitCode))" }
+          Start-Process (Join-Path $dir 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait
+          # The uninstaller hands over to a copy of itself, so wait for that copy to finish.
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $app) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path $app) { throw "Soundcrate.exe is still there after uninstalling" }
+
       - uses: actions/upload-artifact@v4
         if: runner.os != 'Linux'
         with:
           name: Soundcrate-${{ runner.os }}
-          path: build/Soundcrate-*.zip
+          path: |
+            build/Soundcrate-*.dmg
+            build/Soundcrate-*-setup.exe
+          if-no-files-found: error
           retention-days: 30

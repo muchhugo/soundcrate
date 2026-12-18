@@ -45,15 +45,34 @@ Soundcrate runs on macOS on Apple silicon (M1 or newer) and 64-bit Windows.
 Each version is published on the
 [Releases](https://github.com/muchhugo/soundcrate/releases) page.
 
-1. Download the `-mac.zip` or the `-windows.zip` from the latest release.
-2. Unzip it. On a Mac, the build is not notarized yet, so run this once in
-   Terminal before opening it:
-   `xattr -dr com.apple.quarantine Soundcrate.app`
-3. Open Soundcrate. The first time, it downloads the AI model (about 780 MB)
-   and checks it; the bottom bar shows the progress. Until it finishes,
-   everything works except similar sounds, phrase search and label
-   suggestions.
-4. Add your sample folders and let it analyse. It works while you browse.
+### Mac
+
+1. Download `Soundcrate-x.y.z-mac-apple-silicon.dmg` from the latest release.
+2. Open it and drag **Soundcrate** into the **Applications** folder in the
+   window that opens.
+3. The first time, macOS says it can't verify the developer, because the app
+   isn't signed with a paid Apple account. Try to open it once and close the
+   warning. Then go to **System Settings › Privacy & Security**, scroll to the
+   bottom and click **Open Anyway**. You do this once per version.
+
+### Windows
+
+1. Download `Soundcrate-x.y.z-windows-x64-setup.exe` and double-click it.
+2. The installer isn't signed, so Windows may show the blue SmartScreen
+   window. Click **More info**, then **Run anyway**.
+3. It installs for your user, with no admin prompt, and adds Soundcrate to the
+   Start menu.
+
+### First start
+
+The first time, Soundcrate downloads the AI model (about 780 MB) and checks
+it; the bottom bar shows the progress. Until it finishes, everything works
+except similar sounds, phrase search and label suggestions. Then add your
+sample folders and let it analyse. It works while you browse.
+
+To remove it, drag Soundcrate from Applications to the Trash on a Mac, or
+uninstall it from **Settings › Apps** on Windows, which asks whether to delete
+your library and the model too. Your sample files are never touched.
 
 Builds from source or from CI don't download the model. Unzip the
 `Soundcrate-models` artifact from a green CI run (or the model files from a
@@ -78,7 +97,11 @@ the audio graph, so the app only decodes, resamples and pads.
   against it. They are only for development; the app does not need Python.
 - `assets/`: the icon and logo. `assets/brand/` has the drawings as SVG and
   `assets/icons/` the app icons built from them by `scripts/make-icons.py`.
-- `scripts/mac-app.sh`: packs the macOS app.
+  `assets/fonts/` has the app's typeface.
+- `packaging/`: the Mac disk image window and the Windows installer script,
+  with pictures drawn by `scripts/make-installer-art.py`.
+- `scripts/mac-app.sh` and `scripts/mac-dmg.sh`: pack the macOS app and put
+  it in a disk image.
 
 ## Building
 
@@ -100,4 +123,5 @@ are in [docs/engineering](docs/engineering/DEVELOPMENT-STANDARDS.md).
 ## License
 
 MIT. GPUI is Apache-2.0; the CLAP weights are Apache-2.0. The logo's lettering
-is drawn from Unbounded, under the SIL Open Font License 1.1.
+is drawn from Unbounded, and the app's typeface, Soundcrate Sans, is IBM Plex
+Sans renamed; both are under the SIL Open Font License 1.1.

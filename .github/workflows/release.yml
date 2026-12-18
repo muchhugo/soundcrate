@@ -1,5 +1,6 @@
-# Publishes a GitHub release: the app for Mac (Apple silicon) and Windows, and
-# the AI model files the app downloads the first time it opens.
+# Publishes a GitHub release: the installers for Mac (Apple silicon, a DMG) and
+# Windows (a setup program), and the AI model files the app downloads the first
+# time it opens.
 #
 # Start it from Actions > Release > Run workflow, or by pushing a tag v<version>.
 # The version must match the one in Cargo.toml, and the notes are read from
@@ -84,23 +85,39 @@ jobs:
           persist-credentials: false
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/setup-python@v5
+        if: runner.os == 'macOS'
+        with:
+          python-version: "3.13"
       - name: Build and package (Mac)
         if: runner.os == 'macOS'
         run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet dmgbuild==1.6.7
+          export PATH="$RUNNER_TEMP/venv/bin:$PATH"
           scripts/mac-app.sh build
-          cd build && ditto -c -k --keepParent Soundcrate.app "Soundcrate-$TAG-mac.zip"
-      - name: Build and package (Windows)
+          scripts/mac-dmg.sh build
+      - name: Build (Windows)
         if: runner.os == 'Windows'
+        run: cargo build --release --locked -p soundcrate-desktop
+      - name: Installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          cargo build --release --locked -p soundcrate-desktop
-          mkdir -p build
-          cp target/release/soundcrate-desktop.exe build/Soundcrate.exe
-          cp target/release/*.dll build/ 2>/dev/null || true
-          cd build && 7z a -tzip "Soundcrate-$TAG-windows.zip" Soundcrate.exe ./*.dll
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --version=6.4.3 --no-progress -y
+          }
+          $version = $env:TAG.Substring(1)
+          & $iscc /Qp "/DAppVersion=$version" "/DBinDir=$env:GITHUB_WORKSPACE\target\release" "/DOutDir=$env:GITHUB_WORKSPACE\build" packaging\windows\soundcrate.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ runner.os }}
-          path: build/Soundcrate-*.zip
+          path: |
+            build/Soundcrate-*.dmg
+            build/Soundcrate-*-setup.exe
+          if-no-files-found: error
           retention-days: 3
 
   publish:

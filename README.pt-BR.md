@@ -45,14 +45,36 @@ O Soundcrate roda no Mac com chip Apple (M1 ou mais novo) e no Windows 64 bits.
 Cada versão sai na página de
 [Releases](https://github.com/muchhugo/soundcrate/releases).
 
-1. Baixe o `-mac.zip` ou o `-windows.zip` da versão mais recente.
-2. Descompacte. No Mac ele ainda não é notarizado, então rode isso uma vez no
-   Terminal antes de abrir:
-   `xattr -dr com.apple.quarantine Soundcrate.app`
-3. Abra o Soundcrate. Na primeira vez ele baixa o modelo de IA (uns 780 MB)
-   e confere; a barra de baixo mostra o progresso. Até terminar, tudo
-   funciona, menos sons parecidos, busca por frase e sugestão de rótulos.
-4. Adicione suas pastas de samples e deixe analisar. Dá pra usar enquanto isso.
+### Mac
+
+1. Baixe o `Soundcrate-x.y.z-mac-apple-silicon.dmg` da versão mais recente.
+2. Abra e arraste o **Soundcrate** pra pasta **Aplicativos** na janela que
+   aparece.
+3. Na primeira vez, o macOS diz que não consegue verificar o desenvolvedor,
+   porque o app não é assinado com uma conta paga da Apple. Tente abrir uma vez
+   e feche o aviso. Depois vá em **Ajustes do Sistema › Privacidade e
+   Segurança**, role até o fim e clique em **Abrir Mesmo Assim**. Isso é uma
+   vez por versão.
+
+### Windows
+
+1. Baixe o `Soundcrate-x.y.z-windows-x64-setup.exe` e dê dois cliques.
+2. O instalador não é assinado, então o Windows pode mostrar a janela azul do
+   SmartScreen. Clique em **Mais informações** e depois em **Executar assim
+   mesmo**.
+3. Ele instala só pro seu usuário, sem pedir senha de administrador, e coloca
+   o Soundcrate no menu Iniciar.
+
+### Primeira vez
+
+Na primeira vez, o Soundcrate baixa o modelo de IA (uns 780 MB) e confere; a
+barra de baixo mostra o progresso. Até terminar, tudo funciona, menos sons
+parecidos, busca por frase e sugestão de rótulos. Depois adicione suas pastas
+de samples e deixe analisar. Dá pra usar enquanto isso.
+
+Pra tirar, arraste o Soundcrate de Aplicativos pro Lixo no Mac, ou desinstale
+em **Configurações › Aplicativos** no Windows, que pergunta se apaga também a
+sua biblioteca e o modelo. Os seus arquivos de samples nunca são mexidos.
 
 Compilando do código ou baixando do CI, o app não baixa o modelo. Descompacte o
 `Soundcrate-models` de uma execução verde do CI (ou os arquivos do modelo de
@@ -77,7 +99,11 @@ então o app só decodifica, reamostra e completa o tamanho.
   do Rust. São só pra desenvolvimento; o app não precisa de Python.
 - `assets/`: o ícone e o logo. `assets/brand/` tem os desenhos em SVG e
   `assets/icons/` os ícones do app, gerados por `scripts/make-icons.py`.
-- `scripts/mac-app.sh`: empacota o app do Mac.
+  `assets/fonts/` tem a fonte do app.
+- `packaging/`: a janela da imagem de disco do Mac e o script do instalador do
+  Windows, com as imagens feitas por `scripts/make-installer-art.py`.
+- `scripts/mac-app.sh` e `scripts/mac-dmg.sh`: empacotam o app do Mac e põem
+  numa imagem de disco.
 
 ## Compilar
 
@@ -100,4 +126,5 @@ um problema de segurança. As regras do projeto estão em
 ## Licença
 
 MIT. O GPUI é Apache-2.0 e os pesos do CLAP são Apache-2.0. As letras do logo
-são desenhadas a partir da fonte Unbounded, sob a SIL Open Font License 1.1.
+são desenhadas a partir da fonte Unbounded, e a fonte do app, Soundcrate Sans,
+é a IBM Plex Sans com outro nome; as duas são da SIL Open Font License 1.1.
