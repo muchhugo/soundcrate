@@ -95,12 +95,53 @@ Filename: "{app}\Soundcrate.exe"; Description: "{cm:LaunchProgram,Soundcrate}"; 
 [Code]
 { The library and the AI model (about 780 MB) live in the user's AppData\Roaming\Soundcrate.
   They go only when the user says so. Sample files are never touched. }
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+function IsPlainPath(const Path: String; IsDirectory: Boolean): Boolean;
+var
+  Entry: TFindRec;
 begin
-  if CurUninstallStep = usPostUninstall then
+  Result := False;
+  if FindFirst(Path, Entry) then
   begin
-    if (not UninstallSilent) and DirExists(ExpandConstant('{userappdata}\Soundcrate')) and
-       (MsgBox(CustomMessage('RemoveData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
-      DelTree(ExpandConstant('{userappdata}\Soundcrate'), True, True, True);
+    try
+      Result := ((Entry.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) = 0) and
+        (((Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) = IsDirectory);
+    finally
+      FindClose(Entry);
+    end;
   end;
+end;
+
+procedure RemoveSoundcrateFile(const Path: String);
+begin
+  if IsPlainPath(Path, False) then
+    DeleteFile(Path);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir, ModelDir: String;
+begin
+  if (CurUninstallStep <> usPostUninstall) or UninstallSilent then
+    Exit;
+  DataDir := ExpandConstant('{userappdata}\Soundcrate');
+  if not IsPlainPath(DataDir, True) then
+    Exit;
+  if MsgBox(CustomMessage('RemoveData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+    Exit;
+  { Only delete known app data; unrelated files can share these folders. }
+  if not IsPlainPath(DataDir, True) then
+    Exit;
+  RemoveSoundcrateFile(DataDir + '\library.db');
+  RemoveSoundcrateFile(DataDir + '\library.db-wal');
+  RemoveSoundcrateFile(DataDir + '\library.db-shm');
+  RemoveSoundcrateFile(DataDir + '\library.db-journal');
+  ModelDir := DataDir + '\models';
+  if IsPlainPath(ModelDir, True) then
+  begin
+    RemoveSoundcrateFile(ModelDir + '\clap_audio.onnx');
+    RemoveSoundcrateFile(ModelDir + '\clap_text.onnx');
+    RemoveSoundcrateFile(ModelDir + '\tokenizer.json');
+    RemoveDir(ModelDir);
+  end;
+  RemoveDir(DataDir);
 end;
