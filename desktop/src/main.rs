@@ -2055,24 +2055,6 @@ fn mini_wave_peaks(peaks: &[(f32, f32)]) -> Vec<f32> {
         .collect()
 }
 
-#[cfg(test)]
-mod mini_wave_tests {
-    use super::*;
-
-    #[test]
-    fn empty_and_short_waveforms_render_without_panic() {
-        assert!(mini_wave_peaks(&[]).is_empty());
-        assert_eq!(mini_wave_peaks(&[(-0.75, 0.25)]), vec![0.75; 64]);
-    }
-
-    #[test]
-    fn waveform_bars_keep_the_peak_magnitude() {
-        let mut peaks = vec![(0.0, 0.0); 128];
-        peaks[80] = (-0.9, 0.2);
-        assert_eq!(mini_wave_peaks(&peaks)[40], 0.9);
-    }
-}
-
 const SHARPS: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
@@ -2267,4 +2249,22 @@ fn main() {
                 .detach();
             }
         });
+}
+
+#[cfg(test)]
+mod mini_wave_tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_short_waveforms_render_without_panic() {
+        assert!(mini_wave_peaks(&[]).is_empty());
+        assert_eq!(mini_wave_peaks(&[(-0.75, 0.25)]), vec![0.75; 64]);
+    }
+
+    #[test]
+    fn waveform_bars_keep_the_peak_magnitude() {
+        let mut peaks = vec![(0.0, 0.0); 128];
+        peaks[80] = (-0.9, 0.2);
+        assert_eq!(mini_wave_peaks(&peaks)[40], 0.9);
+    }
 }
