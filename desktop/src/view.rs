@@ -2967,7 +2967,7 @@ impl Browser {
             )
     }
 
-    /// A short message over the bottom of the list, for a few seconds.
+    /// A transient message centered in the window, above the player when open.
     fn toast(&self) -> Option<impl IntoElement> {
         if self.status.is_empty() {
             return None;
@@ -2976,16 +2976,25 @@ impl Browser {
             div()
                 .absolute()
                 .bottom(px(16.0))
-                .left(px(PAGE_X))
-                .max_w(px(560.0))
-                .px_3()
-                .py_2()
-                .rounded(px(6.0))
-                .bg(rgb(ACCENT()))
-                .text_color(rgb(ON_ACCENT()))
-                .text_xs()
-                .shadow_md()
-                .child(self.status.clone()),
+                .left_0()
+                .right_0()
+                .px(px(PAGE_X))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(560.0))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .bg(rgb(ACCENT()))
+                        .text_color(rgb(ON_ACCENT()))
+                        .text_xs()
+                        .text_center()
+                        .shadow_md()
+                        .child(self.status.clone()),
+                ),
         )
     }
 
@@ -3726,8 +3735,7 @@ impl Render for Browser {
                     .when(!packs_page, |d| d.child(self.toolbar(cx)))
             })
             .when(show_list, |d| d.child(self.list_header(cx)))
-            .child(body)
-            .children(self.toast());
+            .child(body);
         let center = div()
             .flex_1()
             .h_full()
@@ -3786,20 +3794,24 @@ impl Render for Browser {
                 // Settings take the whole window, under their own bar.
                 Some(section) => d.child(
                     div()
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .flex()
                         .overflow_hidden()
-                        .child(self.settings_page(section, cx)),
+                        .child(self.settings_page(section, cx))
+                        .children(self.toast()),
                 ),
                 None => d.child(self.top_bar(cx)).child(
                     div()
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .flex()
                         .overflow_hidden()
                         .child(self.sidebar(cx))
-                        .child(center),
+                        .child(center)
+                        .children(self.toast()),
                 ),
             })
             .children(self.player_panel(cx))
