@@ -1199,19 +1199,50 @@ impl Library {
 
     // ---- duplicates -------------------------------------------------------
 
-    /// Groups of samples with identical bytes (same size and fingerprint),
-    /// largest groups first.
+    /// Groups of samples with identical current bytes, largest groups first.
     pub fn exact_duplicates(&self) -> Result<Vec<Vec<i64>>> {
         let mut st = self.conn.prepare(
-            "SELECT group_concat(f.id) FROM files f JOIN roots r ON r.id = f.root_id
-             WHERE f.missing = 0 AND r.online = 1 AND f.fingerprint <> ''
-             GROUP BY f.size, f.fingerprint HAVING count(*) > 1 ORDER BY count(*) DESC",
+            "WITH candidates AS (
+                 SELECT f.size, f.fingerprint
+                 FROM files f JOIN roots r ON r.id = f.root_id
+                 WHERE f.missing = 0 AND r.online = 1 AND f.fingerprint <> ''
+                 GROUP BY f.size, f.fingerprint HAVING count(*) > 1
+             )
+             SELECT f.id, r.path, f.rel_path, f.size
+             FROM candidates c JOIN files f ON f.size = c.size AND f.fingerprint = c.fingerprint
+             JOIN roots r ON r.id = f.root_id WHERE f.missing = 0 AND r.online = 1
+             ORDER BY f.id",
         )?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?.split(',').filter_map(|s| s.parse().ok()).collect());
+        let mut rows = st.query([])?;
+        let mut groups = std::collections::HashMap::<u64, Vec<(PathBuf, Vec<i64>)>>::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let root: String = row.get(1)?;
+            let relative: String = row.get(2)?;
+            let size: i64 = row.get(3)?;
+            let path = Path::new(&root).join(relative);
+            let Ok(size) = u64::try_from(size) else {
+                continue;
+            };
+            let Ok(hash) = sample_hash(&path, size) else {
+                continue;
+            };
+            let representatives = groups.entry(hash).or_default();
+            if let Some((_, ids)) = representatives
+                .iter_mut()
+                .find(|(first, _)| same_sample_bytes(first, &path, size).unwrap_or(false))
+            {
+                ids.push(id);
+            } else {
+                representatives.push((path, vec![id]));
+            }
         }
+        let mut out: Vec<_> = groups
+            .into_values()
+            .flatten()
+            .filter_map(|(_, ids)| (ids.len() > 1).then_some(ids))
+            .collect();
+        out.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         Ok(out)
     }
 
@@ -1242,6 +1273,54 @@ pub fn relative_key(tonic: u8, minor: bool) -> (u8, bool) {
     } else {
         ((tonic + 9) % 12, true)
     }
+}
+
+fn open_sample_for_comparison(path: &Path, size: u64) -> std::io::Result<std::fs::File> {
+    let matches = |meta: std::fs::Metadata| meta.is_file() && meta.len() == size;
+    if matches(std::fs::metadata(path)?) {
+        let file = std::fs::File::open(path)?;
+        if matches(file.metadata()?) {
+            return Ok(file);
+        }
+    }
+    Err(std::io::Error::other("sample changed since its scan"))
+}
+
+/// An ephemeral whole-file hash avoids comparing unrelated shortlist members
+/// pairwise. A matching hash is never enough to call two samples identical.
+fn sample_hash(path: &Path, mut size: u64) -> std::io::Result<u64> {
+    use std::hash::{DefaultHasher, Hasher};
+    use std::io::Read;
+
+    let mut file = open_sample_for_comparison(path, size)?;
+    let mut hash = DefaultHasher::new();
+    let mut buf = [0; 16 * 1024];
+    while size > 0 {
+        let len = size.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..len])?;
+        hash.write(&buf[..len]);
+        size -= len as u64;
+    }
+    Ok(hash.finish())
+}
+
+fn same_sample_bytes(a: &Path, b: &Path, mut size: u64) -> std::io::Result<bool> {
+    use std::io::Read;
+
+    let mut a = open_sample_for_comparison(a, size)?;
+    let mut b = open_sample_for_comparison(b, size)?;
+    let mut left = [0; 16 * 1024];
+    let mut right = [0; 16 * 1024];
+    while size > 0 {
+        let len = size.min(left.len() as u64) as usize;
+        a.read_exact(&mut left[..len])?;
+        b.read_exact(&mut right[..len])?;
+        if left[..len] != right[..len] {
+            return Ok(false);
+        }
+        size -= len as u64;
+    }
+    Ok(a.read(&mut left[..1])? == 0 && b.read(&mut right[..1])? == 0)
 }
 
 /// Points a hidden sample at the file it moved to, keeping its favorites,
@@ -1698,6 +1777,35 @@ mod tests {
     use super::*;
     use crate::analysis::Key;
 
+    #[test]
+    fn duplicates_are_verified_against_current_sample_bytes() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut lib = Library::in_memory().unwrap();
+        let root = lib.add_root(folder.path()).unwrap();
+        let files = [
+            ("a.wav", [1; 100]),
+            ("b.wav", [1; 100]),
+            ("c.wav", [2; 100]),
+        ];
+        for (name, bytes) in files {
+            std::fs::write(folder.path().join(name), bytes).unwrap();
+        }
+        let new: Vec<_> = files.iter().map(|(name, _)| nf(name, "same")).collect();
+        lib.apply_scan(root, "samples", &new, &[], &[]).unwrap();
+        let rows = lib
+            .query(&Query {
+                sort: Sort::Name,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            lib.exact_duplicates().unwrap(),
+            vec![vec![rows[0].id, rows[1].id]]
+        );
+        std::fs::write(folder.path().join("b.wav"), [3; 101]).unwrap();
+        assert!(lib.exact_duplicates().unwrap().is_empty());
+    }
+
     fn nf(rel: &str, fp: &str) -> NewFile {
         NewFile {
             rel_path: rel.into(),
@@ -2074,7 +2182,6 @@ mod tests {
         assert_eq!(lib.collections().unwrap()[0].files, 1);
         assert_eq!(lib.collections_of(ids[2]).unwrap(), vec![c]);
         assert_eq!(lib.label_targets("instrument").unwrap().len(), 3);
-        assert_eq!(lib.exact_duplicates().unwrap(), vec![vec![ids[0], ids[1]]]);
         assert_eq!(relative_key(9, true), (0, false));
         assert_eq!(relative_key(0, false), (9, true));
         lib.set_setting("lang", "pt").unwrap();
