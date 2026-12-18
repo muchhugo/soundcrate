@@ -46,3 +46,10 @@ drag = "2.2.0"
 # `runtime_shaders` compiles GPUI's Metal shaders when the app starts, so building needs no Metal
 # toolchain. `font-kit` is the Mac's text support: without it GPUI draws no text at all.
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibility", "NSWorkspace"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }

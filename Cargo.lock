@@ -5687,6 +5687,7 @@ name = "soundcrate-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ashpd 0.13.13",
  "dirs",
  "drag",
  "embed-resource",
@@ -5695,6 +5696,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "notify",
+ "objc2-app-kit 0.3.2",
  "raw-window-handle",
  "rodio",
  "sha2",
@@ -5702,6 +5704,7 @@ dependencies = [
  "sys-locale",
  "tempfile",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

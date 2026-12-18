@@ -16,6 +16,7 @@ mod engine;
 mod fonts;
 mod i18n;
 mod menus;
+mod motion;
 mod player;
 mod power;
 mod text_input;
@@ -2192,6 +2193,7 @@ fn main() {
     gpui_platform::application()
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
+            motion::install(cx);
             if let Err(e) = fonts::load(cx) {
                 eprintln!("could not load the app's typeface: {e:#}");
             }
