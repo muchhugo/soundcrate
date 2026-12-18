@@ -13,6 +13,9 @@ use crate::engine;
 /// Side of a cover thumbnail, in pixels. Big enough for the pack page on a
 /// retina screen.
 const SIDE: u32 = 320;
+const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SOURCE_SIDE: u32 = 8192;
+const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Packs are told apart by their library folder and their folder in it.
 pub type PackKey = (i64, String);
@@ -33,6 +36,9 @@ pub fn thumbnail(src: &Path) -> Option<PathBuf> {
 
 fn thumbnail_in(src: &Path, cache: &Path) -> Option<PathBuf> {
     let meta = std::fs::metadata(src).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SOURCE_BYTES {
+        return None;
+    }
     let mtime = meta
         .modified()
         .ok()
@@ -52,12 +58,16 @@ fn thumbnail_in(src: &Path, cache: &Path) -> Option<PathBuf> {
     if out.is_file() {
         return Some(out);
     }
-    let img = image::ImageReader::open(src)
+    let mut reader = image::ImageReader::open(src)
         .ok()?
         .with_guessed_format()
-        .ok()?
-        .decode()
         .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_SIDE);
+    limits.max_image_height = Some(MAX_SOURCE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     // Fill the square, cutting the longer side.
     let (w, h) = (img.width(), img.height());
     let side = w.min(h);
@@ -68,12 +78,11 @@ fn thumbnail_in(src: &Path, cache: &Path) -> Option<PathBuf> {
     let small = square.resize_exact(SIDE, SIDE, image::imageops::FilterType::Lanczos3);
     std::fs::create_dir_all(cache).ok()?;
     // Written under another name first, so a half-written file is never read.
-    let tmp = out.with_extension("tmp");
-    small
-        .to_rgb8()
-        .save_with_format(&tmp, image::ImageFormat::Png)
+    let mut tmp = tempfile::NamedTempFile::new_in(cache).ok()?;
+    image::DynamicImage::ImageRgb8(small.to_rgb8())
+        .write_to(tmp.as_file_mut(), image::ImageFormat::Png)
         .ok()?;
-    std::fs::rename(&tmp, &out).ok()?;
+    tmp.persist(&out).ok()?;
     Some(out)
 }
 
@@ -129,6 +138,18 @@ mod tests {
     fn colour_is_stable() {
         assert_eq!(color_index("Funk BR", 6), color_index("Funk BR", 6));
         assert!(color_index("anything", 6) < 6);
+    }
+
+    #[test]
+    fn skips_a_cover_outside_the_dimension_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("covers");
+        let src = dir.path().join("panorama.png");
+        image::RgbImage::from_pixel(MAX_SOURCE_SIDE + 1, 8, image::Rgb([200, 120, 40]))
+            .save(&src)
+            .unwrap();
+        assert!(thumbnail_in(&src, &cache).is_none());
+        assert!(!cache.exists());
     }
 
     #[test]
