@@ -1,30 +1,42 @@
-# Publishes GitHub releases from tags.
-#   models-v*  exports the AI model and publishes its files with their SHA-256.
-#              The app downloads them from there on first start.
-#   v*         builds the app for Mac (Apple silicon) and Windows and publishes it
-#              with the notes in .github/release-notes/<tag>.md.
+# Publishes a GitHub release: the app for Mac (Apple silicon) and Windows, and
+# the AI model files the app downloads the first time it opens.
+#
+# Start it from Actions > Release > Run workflow, or by pushing a tag v<version>.
+# The version must match the one in Cargo.toml, and the notes are read from
+# .github/release-notes/v<version>.md.
 name: Release
 
 on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish, as in Cargo.toml (for example 0.1.0)"
+        required: true
   push:
-    tags: ["v*", "models-v*"]
+    tags: ["v*"]
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  TAG: ${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
 
 jobs:
+  # Exports the model and works out the SHA-256 the app will check.
   models:
-    if: startsWith(github.ref_name, 'models-v')
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
+    outputs:
+      files: ${{ steps.sums.outputs.files }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Version and notes match
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "v$version" = "$TAG" ] || { echo "::error::Cargo.toml says $version, the release is $TAG"; exit 1; }
+          test -f ".github/release-notes/$TAG.md" || { echo "::error::Missing .github/release-notes/$TAG.md"; exit 1; }
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -36,37 +48,26 @@ jobs:
         run: |
           python models/export_clap.py --model laion/larger_clap_music --out build/clap_audio.onnx
           python models/export_clap_text.py --model laion/larger_clap_music --out build/clap_text.onnx
-      - name: Checksums and notes
+      - name: Checksums
+        id: sums
         run: |
-          cd build
-          sha256sum clap_audio.onnx clap_text.onnx tokenizer.json > SHA256SUMS
-          {
-            cat ../models/MODEL.md
-            echo
-            echo "## SHA-256"
-            echo
-            echo '```'
-            cat SHA256SUMS
-            echo '```'
-            echo
-            echo "## Sizes"
-            echo
-            echo '```'
-            stat -c '%n %s' clap_audio.onnx clap_text.onnx tokenizer.json
-            echo '```'
-          } > notes.md
-          cat notes.md
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cd build
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
-            --title "AI model ($GITHUB_REF_NAME)" --notes-file notes.md \
-            clap_audio.onnx clap_text.onnx tokenizer.json SHA256SUMS
+          mkdir dist
+          cp build/clap_audio.onnx build/clap_text.onnx build/tokenizer.json dist/
+          cd dist
+          files=""
+          for f in clap_audio.onnx clap_text.onnx tokenizer.json; do
+            files="$files$f:$(sha256sum "$f" | cut -d' ' -f1):$(stat -c %s "$f");"
+          done
+          echo "files=$files" >> "$GITHUB_OUTPUT"
+          echo "$files" | tr ';' '\n'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-models
+          path: dist
+          retention-days: 3
 
   app:
-    if: startsWith(github.ref_name, 'v')
+    needs: models
     strategy:
       matrix:
         os: [macos-26, windows-latest]
@@ -74,19 +75,20 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      SOUNDCRATE_MODEL_URL: https://github.com/${{ github.repository }}/releases/download/${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
+      SOUNDCRATE_MODEL_FILES: ${{ needs.models.outputs.files }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Release notes exist
-        run: test -f ".github/release-notes/$GITHUB_REF_NAME.md"
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Build and package (Mac)
         if: runner.os == 'macOS'
         run: |
           scripts/mac-app.sh build
-          cd build && ditto -c -k --keepParent Soundcrate.app "Soundcrate-$GITHUB_REF_NAME-mac.zip"
+          cd build && ditto -c -k --keepParent Soundcrate.app "Soundcrate-$TAG-mac.zip"
       - name: Build and package (Windows)
         if: runner.os == 'Windows'
         run: |
@@ -94,7 +96,7 @@ jobs:
           mkdir -p build
           cp target/release/soundcrate-desktop.exe build/Soundcrate.exe
           cp target/release/*.dll build/ 2>/dev/null || true
-          cd build && 7z a -tzip "Soundcrate-$GITHUB_REF_NAME-windows.zip" Soundcrate.exe ./*.dll
+          cd build && 7z a -tzip "Soundcrate-$TAG-windows.zip" Soundcrate.exe ./*.dll
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ runner.os }}
@@ -119,7 +121,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          (cd dist && sha256sum Soundcrate-*.zip > SHA256SUMS && cat SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Soundcrate ${GITHUB_REF_NAME#v}" --notes-file ".github/release-notes/$GITHUB_REF_NAME.md" \
-            dist/Soundcrate-*.zip dist/SHA256SUMS
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          if [ "$GITHUB_EVENT_NAME" = push ]; then where=(--verify-tag); else where=(--target "$GITHUB_SHA"); fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${where[@]}" \
+            --title "Soundcrate ${TAG#v}" --notes-file "../.github/release-notes/$TAG.md" ./*

@@ -31,11 +31,14 @@ It helps a lot to know:
   run code.
 - A file name or folder (symlink, junction, odd characters) that makes a drag
   hand another app a different file than the one shown.
-- The app reaching the network. It makes no network calls; only the build
-  downloads ONNX Runtime and the model scripts download the weights.
-- A file in the model folder that makes the app run code. Only use the
-  `Soundcrate-models` download from this repository's CI, or files you
-  exported yourself with `models/`.
+- The app reaching the network for anything other than downloading the model
+  files from this repository's release, or sending anything about you or your
+  samples anywhere.
+- A model download that the app accepts though it doesn't match the SHA-256
+  built into the app.
+- A file in the model folder that makes the app run code. Only use the model
+  from this repository's releases or CI, or files you exported yourself with
+  `models/`.
 
 ## What protects you today
 
@@ -47,14 +50,18 @@ It helps a lot to know:
   the app instead, please report it.
 - **No links or file types.** The window registers no URL scheme and no file
   type, so no web page or file can start Soundcrate or send it data.
+- **The model download is checked.** Release builds carry the SHA-256 and
+  size of each model file. The app downloads them over HTTPS from the GitHub
+  release only when the default model folder is missing a file, and throws
+  away any file that doesn't match. It downloads nothing else.
 - **The build:** GitHub Actions jobs read the repository with
-  `persist-credentials: false` and the workflow only has read permission.
+  `persist-credentials: false`. Only the job that publishes a release can
+  write, and it runs only when someone starts the Release workflow or pushes a
+  version tag.
   Rust dependencies are locked (`--locked`) and Python packages are pinned.
 - **Mac test build:** ad-hoc signed, not notarized. macOS will warn when you
   open it.
 
 ## Known limits
 
-- The model file isn't checked against a hash yet. Phase 1 will ship one fixed
-  file and check it before loading.
 - The Mac and Windows test builds aren't signed with a paid certificate.

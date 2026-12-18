@@ -2,7 +2,8 @@
 
 These files let Soundcrate find similar sounds, search by a phrase and
 suggest instruments and genres. Soundcrate reads them from this folder and
-never sends anything over the network.
+never sends anything over the network. Release builds download them by
+themselves the first time and check each one's SHA-256.
 
 | File | What it is |
 | --- | --- |

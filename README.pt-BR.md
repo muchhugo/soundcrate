@@ -29,28 +29,32 @@ arrastar direto pra DAW.
   pedaço da onda pra ficar só com o trecho, ou ligue "No projeto" pra ouvir e
   arrastar uma cópia no tom e BPM do seu projeto. Arraste qualquer linha, ou a
   cópia pronta, pro Ableton Live, FL Studio ou outra DAW.
-- **Privado**: tudo fica no seu computador. Sem conta e sem internet.
+- **Privado**: tudo fica no seu computador. Sem conta. O app só usa a
+  internet uma vez, pra baixar o modelo de IA, e confere cada arquivo.
 - **Idiomas**: português, inglês e espanhol.
 
 ## Situação
 
-Versão 0.1.0, a primeira completa pra testar. O CI gera o app pro Mac e pro
-Windows a cada mudança e guarda os arquivos do modelo como um download
-separado. O que ainda precisa de um computador de verdade pra confirmar está
+Versão 0.1.0, a primeira completa pra testar, está na página de
+[Releases](https://github.com/muchhugo/soundcrate/releases). O CI também gera
+o app pro Mac e pro Windows a cada mudança. O que ainda precisa de um computador de verdade pra confirmar está
 em [docs/testing.md](docs/testing.md) (em inglês).
 
 ## Como testar
 
-1. No GitHub, abra **Actions**, a última execução verde do **CI**, e baixe
-   `Soundcrate-macOS` (Mac com chip M1 ou mais novo) ou `Soundcrate-Windows`,
-   e também `Soundcrate-models`.
-2. Descompacte o app. No Mac ele ainda não é notarizado, então rode isso uma
-   vez no Terminal antes de abrir:
+1. Abra [Releases](https://github.com/muchhugo/soundcrate/releases) e baixe
+   o `-mac.zip` (Mac com chip M1 ou mais novo) ou o `-windows.zip`.
+2. Descompacte. No Mac ele ainda não é notarizado, então rode isso uma vez no
+   Terminal antes de abrir:
    `xattr -dr com.apple.quarantine Soundcrate.app`
-3. Descompacte o `Soundcrate-models` onde quiser, abra **Ajustes** no
-   Soundcrate e escolha essa pasta em Modelo de IA. Sem ele tudo funciona,
-   menos sons parecidos, busca por frase e sugestão de rótulos.
+3. Abra o Soundcrate. Na primeira vez ele baixa o modelo de IA (uns 780 MB)
+   e confere; a barra de baixo mostra o progresso. Até terminar, tudo
+   funciona, menos sons parecidos, busca por frase e sugestão de rótulos.
 4. Adicione suas pastas de samples e deixe analisar. Dá pra usar enquanto isso.
+
+Compilando do código ou baixando do CI, o app não baixa o modelo. Descompacte o
+`Soundcrate-models` de uma execução verde do CI (ou os arquivos do modelo de
+uma release) e escolha essa pasta em **Ajustes**.
 
 ## Contribuir
 

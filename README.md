@@ -29,29 +29,34 @@ on click and lets you drag them straight into your DAW.
   waveform to keep a section, or turn on "In project" to hear and drag a copy
   in your project's key and tempo. Drag any row, or the prepared copy, into
   Ableton Live, FL Studio or any DAW.
-- **Private**: everything stays on your computer. No account, no network.
+- **Private**: everything stays on your computer. No account. The app goes
+  online only once, to download the AI model, and checks every file.
 - **Languages**: Portuguese, English and Spanish.
 
 ## Status
 
-Version 0.1.0, the first complete build for testing. The CI workflow builds it
-for macOS and Windows on every change, and keeps the model files as a separate
-download. What still needs a real computer to confirm is listed in
+Version 0.1.0, the first complete build for testing, is on the
+[Releases](https://github.com/muchhugo/soundcrate/releases) page. The CI
+workflow also builds the app for macOS and Windows on every change. What still needs a real computer to confirm is listed in
 [docs/testing.md](docs/testing.md). The phase 0 results that chose the stack
 are in [docs/phase0.md](docs/phase0.md).
 
 ## Trying it
 
-1. On GitHub, open **Actions**, the latest green **CI** run, and download
-   `Soundcrate-macOS` (Apple silicon, M1 or newer) or `Soundcrate-Windows`,
-   plus `Soundcrate-models`.
-2. Unzip the app. On a Mac, the build is not notarized yet, so run this once
-   in Terminal before opening it:
+1. Open [Releases](https://github.com/muchhugo/soundcrate/releases) and
+   download the `-mac.zip` (Apple silicon, M1 or newer) or the `-windows.zip`.
+2. Unzip it. On a Mac, the build is not notarized yet, so run this once in
+   Terminal before opening it:
    `xattr -dr com.apple.quarantine Soundcrate.app`
-3. Unzip `Soundcrate-models` anywhere, open **Settings** in Soundcrate and
-   choose that folder under the AI model. Without it everything works except
-   similar sounds, phrase search and label suggestions.
+3. Open Soundcrate. The first time, it downloads the AI model (about 780 MB)
+   and checks it; the bottom bar shows the progress. Until it finishes,
+   everything works except similar sounds, phrase search and label
+   suggestions.
 4. Add your sample folders and let it analyse. It works while you browse.
+
+Builds from source or from CI don't download the model. Unzip the
+`Soundcrate-models` artifact from a green CI run (or the model files from a
+release) and choose that folder in **Settings**.
 
 ## Model
 

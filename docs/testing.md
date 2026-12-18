@@ -12,10 +12,13 @@ computer with a real sample library and a DAW.
 | CLAP in Rust matches Python, audio and text | CI job `clap` with the real weights |
 | The app adds a folder, analyses and embeds every sound with the real model | CI job `app` on Linux |
 | The app opens on macOS, Windows and Linux | CI job `desktop` smoke test |
+| First-start model download: progress, SHA-256 check, a bad file thrown away, Try again | A build with the release settings pointed at a local server, under Xvfb |
 | Browsing by hand: list, filters, similar sounds, phrase search, collections, favorites, corrections, keyboard, sections and the project-key copy | Driven under Xvfb on Linux with synthetic samples and a model with random weights, so the rankings were not meaningful |
 
 ## Needs a real computer
 
+- **Model download from GitHub**: the first start of a release build on a
+  real connection, about 780 MB.
 - **Dragging into a DAW** from the new screen, rows and prepared copies, in
   Ableton Live and FL Studio on macOS and Windows. Phase 0 showed the drag
   itself works; the new screen calls the same code.

@@ -34,7 +34,8 @@ judgment. **Project decisions** are choices made for Soundcrate.
 - **Data:** the user's sample folders, read only. The app writes only its own
   library (`library.db` in the data folder, or `SOUNDCRATE_DATA`) and the
   prepared copies it makes for dragging, in the system temp folder. No server,
-  no account, no network calls from the app.
+  no account. The one network call is the model download described under
+  Required.
 - **Systems:** macOS on Apple silicon (ONNX Runtime has no prebuilt library
   for Intel Macs), Windows x64, Linux x64 (Linux
   has no drag out; it copies the path instead).
@@ -51,6 +52,7 @@ judgment. **Project decisions** are choices made for Soundcrate.
 | Mac app | `scripts/mac-app.sh` | `scripts/` | Runs in CI only (universal, ad-hoc signed) |
 | Export model | `python models/export_clap.py --out build/clap_audio.onnx` | `models/` | Runs in CI job `clap` with the real weights |
 | Compare with Python | `cargo run --release -p soundcrate_core --bin soundcrate -- embed ...` then `python models/reference.py ...` | `.github/workflows/ci.yml` | CI job `clap`: minimum cosine 1.000000 over 10 files |
+| Publish a release | Actions > Release > Run workflow, version as in `Cargo.toml` | `.github/workflows/release.yml` | GitHub release with the Mac and Windows zips, the model files and `SHA256SUMS` |
 
 ## Simplicity and responsibilities
 
@@ -110,6 +112,12 @@ that looks wrong but isn't. No banners, no history, no commented-out code.
 - Stored vectors will be tied to one model file. Changing the model means
   computing them again, never mixing vectors from two models.
 - No network calls from the app without a decision recorded here first.
+  Decided for 0.1.0: release builds download the model files once, from this
+  repository's GitHub release, into the default model folder, and check each
+  file's SHA-256 and size built in by the Release workflow
+  (`SOUNDCRATE_MODEL_URL`, `SOUNDCRATE_MODEL_FILES`). Nothing else goes out.
+- Releases are published only by `.github/workflows/release.yml`, started by
+  hand or by a `v<version>` tag, with notes in `.github/release-notes/`.
 
 ## Verification
 

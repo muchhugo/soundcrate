@@ -32,11 +32,14 @@ Ajuda muito saber:
 - Um nome de arquivo ou pasta (link simbólico, junction, caracteres estranhos)
   que faz o arrasto entregar para outro app um arquivo diferente do que aparece
   na lista.
-- O app acessar a internet. Ele não faz nenhuma chamada de rede; só a
-  compilação baixa o ONNX Runtime e os scripts do modelo baixam os pesos.
-- Um arquivo na pasta do modelo que faz o app rodar código. Use só o download
-  `Soundcrate-models` do CI deste repositório, ou arquivos que você mesmo
-  exportou com `models/`.
+- O app acessar a internet pra qualquer coisa além de baixar os arquivos do
+  modelo da release deste repositório, ou mandar qualquer coisa sobre você ou
+  seus samples pra algum lugar.
+- Um download do modelo que o app aceita mesmo sem bater com o SHA-256 que vem
+  dentro do app.
+- Um arquivo na pasta do modelo que faz o app rodar código. Use só o modelo das
+  releases ou do CI deste repositório, ou arquivos que você mesmo exportou com
+  `models/`.
 
 ## O que protege você hoje
 
@@ -49,8 +52,14 @@ Ajuda muito saber:
 - **Sem links nem tipos de arquivo.** A janela não registra esquema de URL nem
   tipo de arquivo, então nenhuma página ou arquivo consegue abrir o Soundcrate
   ou mandar dados para ele.
+- **O download do modelo é conferido.** As versões publicadas levam o
+  SHA-256 e o tamanho de cada arquivo do modelo. O app baixa por HTTPS da
+  release no GitHub só quando falta um arquivo na pasta padrão do modelo, e
+  joga fora qualquer arquivo que não bate. Ele não baixa mais nada.
 - **A compilação:** os jobs do GitHub Actions leem o repositório com
-  `persist-credentials: false` e o workflow só tem permissão de leitura. As
+  `persist-credentials: false`. Só o job que publica uma release pode gravar,
+  e ele só roda quando alguém inicia o workflow Release ou manda uma tag de
+  versão. As
   dependências do Rust estão travadas (`--locked`) e os pacotes do Python têm
   versão fixa.
 - **Versão de teste do Mac:** assinatura ad-hoc, sem notarização. O macOS vai
@@ -58,7 +67,5 @@ Ajuda muito saber:
 
 ## Limites conhecidos
 
-- O arquivo do modelo ainda não é conferido por hash. A fase 1 vai levar um
-  arquivo fixo e conferir antes de carregar.
 - As versões de teste do Mac e do Windows não têm assinatura com certificado
   pago.
