@@ -215,6 +215,7 @@ pub struct Browser {
     covers_busy: bool,
     /// Short waveforms for the rows on screen, by sample.
     pub mini_waves: HashMap<i64, Option<Vec<f32>>>,
+    mini_waves_busy: bool,
     /// The filter whose menu is open, if any.
     pub filter_menu: Option<FilterMenu>,
     /// The window is narrow, so the rows drop their short waveform.
@@ -434,6 +435,7 @@ impl Browser {
             covers: HashMap::new(),
             covers_busy: false,
             mini_waves: HashMap::new(),
+            mini_waves_busy: false,
             filter_menu: None,
             narrow: false,
             key_minor: true,
@@ -795,34 +797,53 @@ impl Browser {
         self.covers.get(&(root, pack_dir.to_string()))?.as_ref()
     }
 
-    /// Reads the short waveforms of these rows if they aren't read yet.
-    pub fn load_mini_waves(&mut self, range: std::ops::Range<usize>) {
-        const BARS: usize = 64;
-        for ix in range {
-            let Some(id) = self.rows.get(ix).map(|r| r.id) else {
-                break;
-            };
-            if self.mini_waves.contains_key(&id) {
-                continue;
-            }
-            let wave = self.lib.waveform(id).ok().flatten().map(|peaks| {
-                let n = peaks.len();
-                if n == 0 {
-                    return Vec::new();
-                }
-                (0..BARS)
-                    .map(|b| {
-                        let a = b * n / BARS;
-                        let z = ((b + 1) * n / BARS).clamp(a + 1, n);
-                        peaks[a..z]
-                            .iter()
-                            .map(|(lo, hi)| lo.abs().max(hi.abs()))
-                            .fold(0.0f32, f32::max)
-                    })
-                    .collect()
-            });
-            self.mini_waves.insert(id, wave);
+    /// Reads the visible rows without making paint wait for SQLite.
+    pub fn load_mini_waves(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        const CACHE_LIMIT: usize = 512;
+        const BATCH_LIMIT: usize = 128;
+        if self.mini_waves_busy {
+            return;
         }
+        let Some(rows) = self.rows.get(range.start..range.end.min(self.rows.len())) else {
+            return;
+        };
+        let ids: Vec<i64> = rows
+            .iter()
+            .map(|row| row.id)
+            .filter(|id| !self.mini_waves.contains_key(id))
+            .take(BATCH_LIMIT)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        if self.mini_waves.len() + ids.len() > CACHE_LIMIT {
+            self.mini_waves
+                .retain(|id, _| rows.iter().take(BATCH_LIMIT).any(|row| row.id == *id));
+        }
+
+        self.mini_waves_busy = true;
+        let generation = self.generation;
+        let db = self.db_path.clone();
+        let task = cx.background_spawn(async move {
+            let lib = Library::open(&db)?;
+            ids.into_iter()
+                .map(|id| Ok((id, lib.waveform(id)?.as_deref().map(mini_wave_peaks))))
+                .collect::<anyhow::Result<Vec<_>>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.mini_waves_busy = false;
+                if this.generation != generation {
+                    cx.notify();
+                } else if let Ok(waves) = result {
+                    this.mini_waves.extend(waves);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn load_index(&mut self, cx: &mut Context<Self>) {
@@ -2013,6 +2034,42 @@ impl Browser {
             self.exit_mode(cx);
         }
         cx.notify();
+    }
+}
+
+fn mini_wave_peaks(peaks: &[(f32, f32)]) -> Vec<f32> {
+    const BARS: usize = 64;
+    if peaks.is_empty() {
+        return Vec::new();
+    }
+    let n = peaks.len();
+    (0..BARS)
+        .map(|bar| {
+            let start = bar * n / BARS;
+            let end = ((bar + 1) * n / BARS).clamp(start + 1, n);
+            peaks[start..end]
+                .iter()
+                .map(|(lo, hi)| lo.abs().max(hi.abs()))
+                .fold(0.0f32, f32::max)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod mini_wave_tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_short_waveforms_render_without_panic() {
+        assert!(mini_wave_peaks(&[]).is_empty());
+        assert_eq!(mini_wave_peaks(&[(-0.75, 0.25)]), vec![0.75; 64]);
+    }
+
+    #[test]
+    fn waveform_bars_keep_the_peak_magnitude() {
+        let mut peaks = vec![(0.0, 0.0); 128];
+        peaks[80] = (-0.9, 0.2);
+        assert_eq!(mini_wave_peaks(&peaks)[40], 0.9);
     }
 }
 

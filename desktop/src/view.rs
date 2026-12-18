@@ -1910,7 +1910,7 @@ impl Browser {
             "samples",
             self.rows.len(),
             cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                this.load_mini_waves(range.clone());
+                this.load_mini_waves(range.clone(), cx);
                 range
                     .map(|ix| this.render_row(ix, cx).into_any_element())
                     .collect::<Vec<AnyElement>>()
