@@ -24,19 +24,8 @@ use crate::engine::ModelState;
 use crate::i18n::{Lang, label, t};
 use crate::{Browser, Mode, Place, key_label, note_label};
 
-const BG: u32 = 0x151518;
-const PANEL: u32 = 0x1d1d21;
-const BORDER: u32 = 0x2a2a31;
-const ROW_HOVER: u32 = 0x24242a;
-const ROW_SELECTED: u32 = 0x2e2648;
-const TEXT: u32 = 0xe8e8ec;
-const DIM: u32 = 0x8b8b94;
-const FAINT: u32 = 0x5c5c66;
-const ACCENT: u32 = 0x7c3aed;
-const ACCENT_SOFT: u32 = 0x7c3aed40;
-const AI: u32 = 0x38bdf8;
-const USER: u32 = 0x4ade80;
-const STAR: u32 = 0xfbbf24;
+use crate::fonts::UI_FONT;
+use crate::theme::*;
 
 fn chip(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
@@ -47,11 +36,11 @@ fn chip(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) -> St
         .rounded_md()
         .text_xs()
         .cursor_pointer()
-        .when(on, |d| d.bg(rgb(ACCENT)).text_color(rgb(0xffffff)))
+        .when(on, |d| d.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT)))
         .when(!on, |d| {
-            d.bg(rgb(0x26262c))
+            d.bg(rgb(BUTTON))
                 .text_color(rgb(TEXT))
-                .hover(|s| s.bg(rgb(0x303038)))
+                .hover(|s| s.bg(rgb(BUTTON_HOVER)))
         })
         .child(text.into())
 }
@@ -70,16 +59,16 @@ fn base_button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> State
 
 fn button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
     base_button(id, text)
-        .bg(rgb(0x2a2a31))
+        .bg(rgb(BUTTON))
         .text_color(rgb(TEXT))
-        .hover(|s| s.bg(rgb(0x34343c)))
+        .hover(|s| s.bg(rgb(BUTTON_HOVER)))
 }
 
 fn primary(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
     base_button(id, text)
         .bg(rgb(ACCENT))
-        .text_color(rgb(0xffffff))
-        .hover(|s| s.bg(rgb(0x8b5cf6)))
+        .text_color(rgb(ON_ACCENT))
+        .hover(|s| s.bg(rgb(ACCENT_HOVER)))
 }
 
 fn heading(text: &'static str) -> Div {
@@ -184,7 +173,7 @@ impl Browser {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .bg(rgb(0x101013))
+                    .bg(rgb(FIELD))
                     .border_1()
                     .border_color(if self.phrase_mode {
                         rgb(AI)
@@ -340,7 +329,7 @@ impl Browser {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .bg(rgb(0x101013))
+                    .bg(rgb(FIELD))
                     .border_1()
                     .border_color(rgb(ACCENT))
                     .child(input.clone()),
@@ -595,7 +584,7 @@ impl Browser {
                 .gap_2()
                 .px_3()
                 .py_1()
-                .bg(rgba(0x38bdf822))
+                .bg(rgba(AI_SOFT))
                 .border_b_1()
                 .border_color(rgb(BORDER))
                 .child(div().text_color(rgb(AI)).child("✦"))
@@ -725,7 +714,7 @@ impl Browser {
                     .child(
                         div()
                             .flex_none()
-                            .when(playing, |d| d.text_color(rgb(0xc4b5fd)))
+                            .when(playing, |d| d.text_color(rgb(WAVE_PLAYED)))
                             .child(if playing {
                                 format!("▶ {}", row.name)
                             } else {
@@ -876,7 +865,7 @@ impl Browser {
             .flex_1()
             .h(px(96.0))
             .rounded_md()
-            .bg(rgb(0x101013))
+            .bg(rgb(FIELD))
             .cursor_crosshair()
             .on_mouse_down(
                 MouseButton::Left,
@@ -896,7 +885,7 @@ impl Browser {
                         if let Some((a, b)) = section {
                             window.paint_quad(fill(
                                 rect(x0 + a * w, y0, (b - a) * w, h),
-                                rgba(0x7c3aed55),
+                                rgba(SECTION),
                             ));
                         }
                         let n = peaks.len().max(1);
@@ -906,9 +895,9 @@ impl Browser {
                             let top = y0 + h / 2.0 - hi * h / 2.0;
                             let bottom = y0 + h / 2.0 - lo * h / 2.0;
                             let color = if played.is_some_and(|p| i <= p) {
-                                rgb(0xc4b5fd)
+                                rgb(WAVE_PLAYED)
                             } else {
-                                rgb(0x6d6d78)
+                                rgb(WAVE)
                             };
                             window.paint_quad(fill(
                                 rect(x0 + i as f32 * bw, top, bw * 0.85, bottom - top),
@@ -916,7 +905,7 @@ impl Browser {
                             ));
                         }
                         if let Some(p) = progress {
-                            window.paint_quad(fill(rect(x0 + p * w, y0, 1.5, h), rgb(0xffffff)));
+                            window.paint_quad(fill(rect(x0 + p * w, y0, 1.5, h), rgb(PLAYHEAD)));
                         }
                     },
                 )
@@ -985,7 +974,7 @@ impl Browser {
                     .rounded_md()
                     .bg(rgb(ACCENT))
                     .text_xs()
-                    .text_color(rgb(0xffffff))
+                    .text_color(rgb(ON_ACCENT))
                     .cursor_grab()
                     .child(format!("⇱ {text}"))
                     .on_mouse_down(
@@ -1406,7 +1395,7 @@ impl Browser {
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
-                                .bg(rgb(0x101013))
+                                .bg(rgb(FIELD))
                                 .border_1()
                                 .border_color(rgb(BORDER))
                                 .child(self.bpm_input.clone()),
@@ -1516,7 +1505,7 @@ impl Browser {
             .top_0()
             .left_0()
             .size_full()
-            .bg(rgba(0x00000099))
+            .bg(rgba(OVERLAY))
             .flex()
             .items_center()
             .justify_center()
@@ -1558,6 +1547,7 @@ impl Render for Browser {
             .flex()
             .flex_col()
             .bg(rgb(BG))
+            .font_family(UI_FONT)
             .text_color(rgb(TEXT))
             .text_sm()
             .on_action(cx.listener(Self::up))

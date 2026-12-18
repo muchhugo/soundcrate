@@ -39,5 +39,6 @@ embed-resource = "3"
 drag = "2.2.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Compiles GPUI's Metal shaders when the app starts, so building needs no Metal toolchain.
-gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+# `runtime_shaders` compiles GPUI's Metal shaders when the app starts, so building needs no Metal
+# toolchain. `font-kit` is the Mac's text support: without it GPUI draws no text at all.
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }

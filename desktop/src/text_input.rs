@@ -28,11 +28,7 @@ const CURSOR_WIDTH: f32 = 2.0;
 /// Height of the cursor and the selection, centred in the row.
 const CARET_HEIGHT: f32 = 18.0;
 
-const TEXT: u32 = 0xe8e8ec;
-const PLACEHOLDER: u32 = 0x8b8b94;
-const ACCENT: u32 = 0x7c3aed;
-/// The accent with alpha, for the selection.
-const SELECTION: u32 = 0x7c3aed66;
+use crate::theme::{ACCENT, DIM as PLACEHOLDER, SELECTION, TEXT};
 
 actions!(
     text_input,

@@ -10,9 +10,11 @@
 mod download;
 mod drag_out;
 mod engine;
+mod fonts;
 mod i18n;
 mod player;
 mod text_input;
+mod theme;
 mod view;
 
 use std::cell::Cell;
@@ -1259,6 +1261,9 @@ fn bind_keys(cx: &mut App) {
 fn main() {
     // `soundcrate-desktop --smoke-test` opens the window and quits, for CI.
     let smoke = std::env::args().any(|a| a == "--smoke-test");
+    // `soundcrate-desktop --check-text` checks that the window can draw text,
+    // then quits. It exits with 1 when it can't, for CI.
+    let check_text = std::env::args().any(|a| a == "--check-text");
     // Any folder given on the command line is added to the library.
     let folders: Vec<PathBuf> = std::env::args()
         .skip(1)
@@ -1266,6 +1271,21 @@ fn main() {
         .filter(|p| p.is_dir())
         .collect();
     gpui_platform::application().run(move |cx: &mut App| {
+        if let Err(e) = fonts::load(cx) {
+            eprintln!("could not load the app's typeface: {e:#}");
+        }
+        if check_text {
+            match fonts::check(cx) {
+                Ok(()) => {
+                    println!("text: ok");
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("text: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1240.0), px(800.0)), cx);
         let options = WindowOptions {
