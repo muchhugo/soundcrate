@@ -2,7 +2,7 @@
 # Windows (a setup program), and the AI model files the app downloads the first
 # time it opens.
 #
-# Start it from Actions > Release > Run workflow, or by pushing a tag v<version>.
+# Start it from Actions > Release > Run workflow on main, or by pushing a tag v<version>.
 # The version must match the one in Cargo.toml, and the notes are read from
 # .github/release-notes/v<version>.md.
 name: Release
@@ -26,6 +26,7 @@ env:
 jobs:
   # Exports the model and works out the SHA-256 the app will check.
   models:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
       files: ${{ steps.sums.outputs.files }}
