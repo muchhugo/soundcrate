@@ -3,12 +3,13 @@
 
 use std::cell::Cell;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use gpui::{
-    Anchor, AnyElement, Bounds, ClickEvent, Context, Div, ElementId, Entity, ExternalPaths,
-    FontWeight, Image, ImageFormat, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    Render, SharedString, Stateful, Svg, Window, anchored, canvas, deferred, div, fill, img, point,
-    prelude::*, px, rgb, rgba, size, svg, uniform_list,
+    Anchor, Animation, AnimationExt, AnyElement, Bounds, ClickEvent, Context, Div, ElementId,
+    Entity, ExternalPaths, FontWeight, Image, ImageFormat, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, Render, SharedString, Stateful, Svg, Window, anchored, canvas,
+    deferred, div, fill, img, point, prelude::*, px, rgb, rgba, size, svg, uniform_list,
 };
 
 /// The app icon, small, for the side bar.
@@ -56,8 +57,8 @@ fn control<E: InteractiveElement>(e: E) -> E {
 }
 
 /// Height of a row in the sample list, normal and compact.
-const ROW_H: f32 = 52.0;
-const ROW_H_COMPACT: f32 = 38.0;
+const ROW_H: f32 = 48.0;
+const ROW_H_COMPACT: f32 = 36.0;
 /// Width of the short waveform in each row.
 const MINI_WAVE_W: f32 = 150.0;
 /// Below this window width the filters open over the list.
@@ -247,7 +248,7 @@ fn heading_with_add(text: &'static str, id: &'static str) -> Stateful<Div> {
 
 fn side_item(
     id: impl Into<ElementId>,
-    _icon: &'static str,
+    glyph: &'static str,
     text: impl Into<SharedString>,
     count: Option<String>,
     on: bool,
@@ -257,16 +258,21 @@ fn side_item(
         .mx_2()
         .px(px(10.0))
         .h(px(30.0))
-        .rounded(px(4.0))
+        .rounded(px(6.0))
         .flex()
         .items_center()
         .gap_2()
         .cursor_pointer()
-        .when(on, |d| d.bg(rgba(ACCENT_SOFT())).text_color(rgb(TEXT())))
+        .when(on, |d| {
+            d.bg(rgba(ACCENT_SOFT()))
+                .text_color(rgb(TEXT()))
+                .font_weight(FontWeight::MEDIUM)
+        })
         .when(!on, |d| {
             d.text_color(rgb(DIM()))
-                .hover(|s| s.text_color(rgb(TEXT())))
+                .hover(|s| s.bg(rgb(ROW_HOVER())).text_color(rgb(TEXT())))
         })
+        .child(icon(glyph, 15.0, if on { TEXT() } else { DIM() }))
         .child(
             div()
                 .flex_1()
@@ -578,15 +584,15 @@ impl Browser {
             div()
                 .flex_1()
                 .max_w(px(520.0))
-                .h(px(32.0))
+                .h(px(34.0))
                 .px_3()
-                .rounded(px(16.0))
+                .rounded(px(8.0))
                 .bg(rgb(FIELD()))
                 .border_1()
                 .border_color(if self.phrase_mode {
                     rgb(TEXT())
                 } else {
-                    rgb(FIELD())
+                    rgb(BORDER())
                 })
                 .flex()
                 .items_center()
@@ -2009,11 +2015,12 @@ impl Browser {
             None
         };
         let row_h = if self.compact { ROW_H_COMPACT } else { ROW_H };
-        let cover_side = if self.compact { 28.0 } else { 40.0 };
+        let cover_side = if self.compact { 26.0 } else { 36.0 };
         let (root, pack_dir) = (row.root_id, row.pack_dir.clone());
         let pack_dir_2 = pack_dir.clone();
         div()
             .id(("row", id as u64))
+            .relative()
             .w_full()
             .h(px(row_h))
             .px(px(PAGE_X))
@@ -2024,7 +2031,18 @@ impl Browser {
             .cursor_pointer()
             .border_b_1()
             .border_color(rgb(BORDER()))
-            .when(selected, |d| d.bg(rgb(ROW_SELECTED())))
+            .when(selected, |d| {
+                d.bg(rgb(ROW_SELECTED())).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(7.0))
+                        .bottom(px(7.0))
+                        .w(px(2.0))
+                        .rounded(px(1.0))
+                        .bg(rgb(ACCENT())),
+                )
+            })
             .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER()))))
             .on_mouse_down(
                 MouseButton::Left,
@@ -2720,35 +2738,49 @@ impl Browser {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.open_pack_of(root2, &pack2, cx)
                 }));
-        let name_col = div()
-            .w(px(200.0))
-            .flex_none()
+        let identity = div()
             .flex()
-            .flex_col()
-            .overflow_hidden()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(cover)
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .whitespace_nowrap()
+                    .w(px(if self.narrow { 138.0 } else { 200.0 }))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
                     .overflow_hidden()
-                    .text_ellipsis()
-                    .child(row.name.clone()),
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(row.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("p-pack")
+                            .text_xs()
+                            .text_color(rgb(DIM()))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(TEXT())).underline())
+                            .child(row.pack.clone())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.open_pack_of(root, &pack, cx)
+                            })),
+                    ),
             )
-            .child(
-                div()
-                    .id("p-pack")
-                    .text_xs()
-                    .text_color(rgb(DIM()))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(TEXT())).underline())
-                    .child(row.pack.clone())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.open_pack_of(root, &pack, cx)
-                    })),
+            // Only the identity fades in. Transport, waveform and layout remain stable.
+            .with_animation(
+                ("player-identity", id as u64),
+                Animation::new(Duration::from_millis(150)),
+                |d, progress| d.opacity(0.72 + 0.28 * progress),
             );
 
         // Not measured yet: the file being played knows. Unknown stays blank
@@ -2836,15 +2868,14 @@ impl Browser {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap_4()
+                .gap_3()
                 .h(px(68.0))
                 .px_4()
                 .border_t_1()
                 .border_color(rgb(BORDER()))
                 .bg(rgb(PANEL()))
                 .child(transport)
-                .child(cover)
-                .child(name_col)
+                .child(identity)
                 .child(wave)
                 .child(facts)
                 .child(actions)

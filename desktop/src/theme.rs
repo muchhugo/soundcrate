@@ -26,12 +26,12 @@ macro_rules! colour {
 }
 
 colour!(
-    /// Window background, side bar, top bar and player.
+    /// Window background and top bar.
     BG,
     0x0f0f0f,
     0xffffff
 );
-colour!(PANEL, 0x0f0f0f, 0xffffff);
+colour!(PANEL, 0x151515, 0xf8f8f8);
 colour!(
     /// Search box, inputs and menus.
     FIELD,
@@ -40,7 +40,7 @@ colour!(
 );
 colour!(BORDER, 0x262626, 0xe6e6e6);
 colour!(ROW_HOVER, 0x1a1a1a, 0xf4f4f4);
-colour!(ROW_SELECTED, 0x232323, 0xe9e9e9);
+colour!(ROW_SELECTED, 0x282828, 0xececec);
 colour!(BUTTON, 0x1a1a1a, 0xf4f4f4);
 colour!(BUTTON_HOVER, 0x262626, 0xe6e6e6);
 
