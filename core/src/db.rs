@@ -1970,7 +1970,7 @@ mod tests {
 
         // Same byte length and deliberately unchanged indexed fingerprint; the
         // actual file stamp, not just its database row, must invalidate reuse.
-        let changed = samples.join("b.wav");
+        let changed = samples.canonicalize().unwrap().join("b.wav");
         let old_time = fs::metadata(&changed).unwrap().modified().unwrap();
         fs::write(&changed, [2; 100]).unwrap();
         File::options()
