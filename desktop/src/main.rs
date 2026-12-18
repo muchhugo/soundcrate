@@ -40,7 +40,7 @@ use soundcrate_core::stretch;
 use soundcrate_core::tags::Kind;
 
 use engine::{Engine, Event, ModelState};
-use i18n::{Lang, t};
+use i18n::{Lang, num, t};
 use player::Player;
 use text_input::{InputEvent, TextInput};
 
@@ -161,7 +161,7 @@ pub struct Browser {
     handle_press: bool,
     pub scroll: UniformListScrollHandle,
     pub focus: FocusHandle,
-    pub scanning: Option<(i64, usize)>,
+    pub scanning: Option<(i64, soundcrate_core::scan::ScanProgress)>,
     last_reload: Instant,
     reload_pending: bool,
 }
@@ -303,7 +303,17 @@ impl Browser {
         for ev in events {
             changed = true;
             match ev {
-                Event::Scanning { root, found } => self.scanning = Some((root, found)),
+                Event::Scanning { root, progress } => {
+                    // New rows arrived: show them now, not when the walk ends.
+                    let grew = self
+                        .scanning
+                        .is_none_or(|(r, p)| r != root || p.added != progress.added);
+                    if grew && progress.added > 0 {
+                        self.refresh_sidebar();
+                        reload = true;
+                    }
+                    self.scanning = Some((root, progress));
+                }
                 Event::Scanned { root, report } => {
                     self.scanning = None;
                     self.refresh_sidebar();
@@ -318,10 +328,10 @@ impl Browser {
                     } else if report.added + report.moved + report.changed + report.gone > 0 {
                         self.status = format!(
                             "{name}: {} {} {}, {} {}",
-                            report.found,
+                            num(self.lang, report.found as i64),
                             t(self.lang, "samples"),
                             t(self.lang, "found"),
-                            report.added,
+                            num(self.lang, report.added as i64),
                             t(self.lang, "new_files")
                         )
                         .into();

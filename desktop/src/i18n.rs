@@ -366,6 +366,12 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
         "Buscando samples en",
     ),
     ("scan_done", "pronto", "done", "listo"),
+    (
+        "looking",
+        "Procurando samples",
+        "Looking for samples",
+        "Buscando samples",
+    ),
     ("new_files", "novos", "new", "nuevos"),
     ("playing", "Tocando", "Playing", "Reproduciendo"),
     (
@@ -430,6 +436,24 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("bpm_any", "Qualquer BPM", "Any BPM", "Cualquier BPM"),
     ("none", "Nenhum", "None", "Ninguno"),
 ];
+
+/// A whole number with the separator people expect: 120.500 in Portuguese
+/// and Spanish, 120,500 in English.
+pub fn num(lang: Lang, n: i64) -> String {
+    let sep = if lang == Lang::En { ',' } else { '.' };
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(sep);
+        }
+        out.push(c);
+    }
+    if n < 0 {
+        out.insert(0, '-');
+    }
+    out
+}
 
 pub fn t(lang: Lang, key: &str) -> &'static str {
     match STRINGS.iter().find(|s| s.0 == key) {
@@ -548,6 +572,14 @@ pub fn describe_instrument(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_get_separators() {
+        assert_eq!(num(Lang::Pt, 120500), "120.500");
+        assert_eq!(num(Lang::En, 1234567), "1,234,567");
+        assert_eq!(num(Lang::Es, 999), "999");
+        assert_eq!(num(Lang::Pt, -1000), "-1.000");
+    }
 
     #[test]
     fn every_string_has_three_languages() {

@@ -285,6 +285,15 @@ pub struct NewFile {
     pub fingerprint: String,
 }
 
+/// What [`Library::add_scanned`] did with one part of a scan.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ScanBatch {
+    /// Samples added for new files.
+    pub added_ids: Vec<i64>,
+    /// Hidden samples that were found again under a new name.
+    pub moved_ids: Vec<i64>,
+}
+
 impl Library {
     /// Opens (or creates) the library at `path`. Several connections may be
     /// open at once, one per background worker.
@@ -381,10 +390,8 @@ impl Library {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Applies one scan of a folder in a single transaction: new files are
-    /// added (or recognised as moved, by fingerprint), changed files lose their
-    /// old analysis, and files that vanished are hidden. Returns
-    /// (added, moved, changed, gone).
+    /// Applies one scan of a folder in one go: [`Library::add_scanned`] and
+    /// then [`Library::finish_scan`]. Returns (added, moved, changed, gone).
     pub fn apply_scan(
         &mut self,
         root: i64,
@@ -393,36 +400,34 @@ impl Library {
         changed: &[(i64, NewFile)],
         seen: &[i64],
     ) -> Result<(usize, usize, usize, usize)> {
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "CREATE TEMP TABLE IF NOT EXISTS seen (id INTEGER PRIMARY KEY)",
-            [],
-        )?;
-        tx.execute("DELETE FROM temp.seen", [])?;
-        {
-            let mut ins = tx.prepare("INSERT OR IGNORE INTO temp.seen (id) VALUES (?1)")?;
-            for id in seen {
-                ins.execute([id])?;
-            }
-        }
-        // Files that were here and aren't now: hidden, so a move elsewhere can
-        // pick them up with their tags, favorites and analysis.
-        let gone = tx.execute(
-            "UPDATE files SET missing = 1
-             WHERE root_id = ?1 AND missing = 0 AND id NOT IN (SELECT id FROM temp.seen)",
-            [root],
-        )?;
-        tx.execute(
-            "UPDATE files SET missing = 0 WHERE root_id = ?1 AND id IN (SELECT id FROM temp.seen)",
-            [root],
-        )?;
+        let batch = self.add_scanned(root, root_name, new, changed)?;
+        let mut seen = seen.to_vec();
+        seen.extend(changed.iter().map(|(id, _)| *id));
+        seen.extend(&batch.moved_ids);
+        let (gone, moved) = self.finish_scan(root, root_name, &seen, &batch.added_ids)?;
+        Ok((
+            batch.added_ids.len() - moved,
+            batch.moved_ids.len() + moved,
+            changed.len(),
+            gone.saturating_sub(moved),
+        ))
+    }
 
-        let mut moved = 0;
-        let mut added = 0;
+    /// Adds part of a scan, so a big folder shows up while it is still being
+    /// walked. New files are added, or recognised as moved when a hidden
+    /// sample has the same fingerprint; changed files lose their old
+    /// analysis. Files a scan didn't see are only dealt with by
+    /// [`Library::finish_scan`].
+    pub fn add_scanned(
+        &mut self,
+        root: i64,
+        root_name: &str,
+        new: &[NewFile],
+        changed: &[(i64, NewFile)],
+    ) -> Result<ScanBatch> {
+        let tx = self.conn.transaction()?;
+        let mut batch = ScanBatch::default();
         for f in new {
-            let (name, folder, ext) = split_rel(&f.rel_path);
-            let tags = tags::from_path(Path::new(&f.rel_path), root_name);
-            let pack = tags.pack.clone().unwrap_or_else(|| root_name.to_string());
             let old: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM files WHERE missing = 1 AND fingerprint = ?1 AND size = ?2 LIMIT 1",
@@ -430,32 +435,28 @@ impl Library {
                     |r| r.get(0),
                 )
                 .optional()?;
-            let id = if let Some(id) = old {
-                tx.execute(
-                    "UPDATE files SET root_id = ?2, rel_path = ?3, name = ?4, folder = ?5, pack = ?6,
-                         ext = ?7, mtime = ?8, missing = 0 WHERE id = ?1",
-                    params![id, root, f.rel_path, name, folder, pack, ext, f.mtime],
-                )?;
-                // The old name's tags no longer apply; the new name's will.
-                clear_source(&tx, id, Source::Name)?;
-                moved += 1;
-                id
+            if let Some(id) = old {
+                move_file(&tx, id, root, root_name, &f.rel_path, f.mtime)?;
+                batch.moved_ids.push(id);
             } else {
+                let (name, folder, ext) = split_rel(&f.rel_path);
+                let tags = tags::from_path(Path::new(&f.rel_path), root_name);
+                let pack = tags.pack.clone().unwrap_or_else(|| root_name.to_string());
                 tx.execute(
                     "INSERT INTO files (root_id, rel_path, name, folder, pack, ext, size, mtime, fingerprint)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                      ON CONFLICT(root_id, rel_path) DO UPDATE SET missing = 0",
                     params![root, f.rel_path, name, folder, pack, ext, f.size, f.mtime, f.fingerprint],
                 )?;
-                added += 1;
-                tx.query_row(
+                let id = tx.query_row(
                     "SELECT id FROM files WHERE root_id = ?1 AND rel_path = ?2",
                     params![root, f.rel_path],
                     |r| r.get(0),
-                )?
-            };
-            apply_name_tags(&tx, id, &tags)?;
-            index_search(&tx, id)?;
+                )?;
+                apply_name_tags(&tx, id, &tags)?;
+                index_search(&tx, id)?;
+                batch.added_ids.push(id);
+            }
         }
         for (id, f) in changed {
             tx.execute(
@@ -470,7 +471,67 @@ impl Library {
             index_search(&tx, *id)?;
         }
         tx.commit()?;
-        Ok((added, moved, changed.len(), gone))
+        Ok(batch)
+    }
+
+    /// Ends a scan of a folder. `seen` holds every sample the scan found that
+    /// was already in the library; `added` the ones it added. Samples not seen
+    /// are hidden, so a move elsewhere can pick them up with their tags,
+    /// favorites and analysis. A hidden sample whose file turned up under a new
+    /// name in this same scan takes that file back, and the copy added for it
+    /// is dropped. Returns (gone, moved).
+    pub fn finish_scan(
+        &mut self,
+        root: i64,
+        root_name: &str,
+        seen: &[i64],
+        added: &[i64],
+    ) -> Result<(usize, usize)> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS seen (id INTEGER PRIMARY KEY)",
+            [],
+        )?;
+        tx.execute("DELETE FROM temp.seen", [])?;
+        {
+            let mut ins = tx.prepare("INSERT OR IGNORE INTO temp.seen (id) VALUES (?1)")?;
+            for id in seen.iter().chain(added) {
+                ins.execute([id])?;
+            }
+        }
+        let gone = tx.execute(
+            "UPDATE files SET missing = 1
+             WHERE root_id = ?1 AND missing = 0 AND id NOT IN (SELECT id FROM temp.seen)",
+            [root],
+        )?;
+        tx.execute(
+            "UPDATE files SET missing = 0 WHERE root_id = ?1 AND id IN (SELECT id FROM temp.seen)",
+            [root],
+        )?;
+        let mut moved = 0;
+        if gone > 0 {
+            for &new_id in added {
+                let (rel, size, mtime, fp): (String, i64, i64, String) = tx.query_row(
+                    "SELECT rel_path, size, mtime, fingerprint FROM files WHERE id = ?1",
+                    [new_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+                let old: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM files WHERE missing = 1 AND fingerprint = ?1 AND size = ?2 LIMIT 1",
+                        params![fp, size],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(old) = old else { continue };
+                tx.execute("DELETE FROM search WHERE rowid = ?1", [new_id])?;
+                tx.execute("DELETE FROM files WHERE id = ?1", [new_id])?;
+                move_file(&tx, old, root, root_name, &rel, mtime)?;
+                moved += 1;
+            }
+        }
+        tx.commit()?;
+        Ok((gone, moved))
     }
 
     /// Deletes samples that have been hidden since their files vanished, in
@@ -1037,6 +1098,31 @@ pub fn relative_key(tonic: u8, minor: bool) -> (u8, bool) {
     } else {
         ((tonic + 9) % 12, true)
     }
+}
+
+/// Points a hidden sample at the file it moved to, keeping its favorites,
+/// collections and analysis. The old name's tags no longer apply; the new
+/// name's do.
+fn move_file(
+    conn: &Connection,
+    id: i64,
+    root: i64,
+    root_name: &str,
+    rel_path: &str,
+    mtime: i64,
+) -> Result<()> {
+    let (name, folder, ext) = split_rel(rel_path);
+    let tags = tags::from_path(Path::new(rel_path), root_name);
+    let pack = tags.pack.clone().unwrap_or_else(|| root_name.to_string());
+    conn.execute(
+        "UPDATE files SET root_id = ?2, rel_path = ?3, name = ?4, folder = ?5, pack = ?6,
+             ext = ?7, mtime = ?8, missing = 0 WHERE id = ?1",
+        params![id, root, rel_path, name, folder, pack, ext, mtime],
+    )?;
+    clear_source(conn, id, Source::Name)?;
+    apply_name_tags(conn, id, &tags)?;
+    index_search(conn, id)?;
+    Ok(())
 }
 
 fn split_rel(rel: &str) -> (String, String, String) {

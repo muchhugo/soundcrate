@@ -23,7 +23,7 @@ use soundcrate_core::tags::Kind;
 use crate::covers;
 use crate::engine::ModelState;
 use crate::fonts::UI_FONT;
-use crate::i18n::{Lang, label, t};
+use crate::i18n::{Lang, label, num, t};
 use crate::theme::*;
 use crate::{Browser, Mode, Place, key_label, note_label};
 
@@ -1835,8 +1835,13 @@ impl Browser {
         let s = self.stats;
         let paused = self.paused();
         let mut progress = Vec::new();
-        if let Some((_, found)) = self.scanning {
-            progress.push(format!("{} {found}…", t(lang, "scanning")));
+        if let Some((_, p)) = self.scanning {
+            progress.push(format!(
+                "{} · {} {}…",
+                t(lang, "looking"),
+                num(lang, p.found as i64),
+                t(lang, "found")
+            ));
         }
         if let ModelState::Downloading(done, total) = self.model {
             progress.push(download_text(lang, done, total));
@@ -1844,18 +1849,18 @@ impl Browser {
         if s.files > 0 {
             if s.analyzed < s.files {
                 progress.push(format!(
-                    "{} {}/{}",
+                    "{} {} / {}",
                     t(lang, "analyzing"),
-                    s.analyzed,
-                    s.files
+                    num(lang, s.analyzed),
+                    num(lang, s.files)
                 ));
             }
             if self.model == ModelState::Ready && s.embedded < s.files {
                 progress.push(format!(
-                    "{} {}/{}",
+                    "{} {} / {}",
                     t(lang, "listening"),
-                    s.embedded,
-                    s.files
+                    num(lang, s.embedded),
+                    num(lang, s.files)
                 ));
             }
             if progress.is_empty() {

@@ -3,7 +3,7 @@
 //! rescan of a large, unchanged library takes a moment.
 
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Result;
 
@@ -23,18 +23,34 @@ pub struct ScanReport {
     pub offline: bool,
 }
 
+/// How far a scan has got, sent now and then while it runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanProgress {
+    /// Audio files seen so far.
+    pub found: usize,
+    /// Samples added to the library so far. When this grows, the list has
+    /// new rows to show.
+    pub added: usize,
+}
+
+/// New files are saved in parts of this size, or sooner when walking is slow,
+/// so they show up while a big folder is still being walked.
+const BATCH: usize = 500;
+const BATCH_TIME: Duration = Duration::from_millis(1500);
+
 pub fn is_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| AUDIO_EXTENSIONS.iter().any(|a| a.eq_ignore_ascii_case(e)))
 }
 
-/// Scans the folder `root_id` points at. `progress` is called now and then
-/// with how many audio files have been seen so far.
+/// Scans the folder `root_id` points at. New files are saved as they are
+/// found, a part at a time, and `progress` is called after each part and every
+/// few hundred files.
 pub fn scan_root(
     lib: &mut Library,
     root_id: i64,
-    progress: &mut dyn FnMut(usize),
+    progress: &mut dyn FnMut(ScanProgress),
 ) -> Result<ScanReport> {
     let Some(root) = lib.roots()?.into_iter().find(|r| r.id == root_id) else {
         anyhow::bail!("folder {root_id} isn't in the library");
@@ -54,7 +70,30 @@ pub fn scan_root(
     let mut new = Vec::new();
     let mut changed = Vec::new();
     let mut seen = Vec::new();
+    let mut added = Vec::new();
+    let mut moved = 0;
+    let mut changed_count = 0;
     let mut found = 0;
+    let mut last_save = Instant::now();
+
+    let save = |lib: &mut Library,
+                new: &mut Vec<NewFile>,
+                changed: &mut Vec<(i64, NewFile)>,
+                seen: &mut Vec<i64>,
+                added: &mut Vec<i64>|
+     -> Result<(usize, usize)> {
+        if new.is_empty() && changed.is_empty() {
+            return Ok((0, 0));
+        }
+        let batch = lib.add_scanned(root_id, &root.name, new, changed)?;
+        seen.extend(changed.iter().map(|(id, _)| *id));
+        seen.extend(&batch.moved_ids);
+        added.extend(&batch.added_ids);
+        let n = changed.len();
+        new.clear();
+        changed.clear();
+        Ok((batch.moved_ids.len(), n))
+    };
 
     let mut stack = vec![root.path.clone()];
     while let Some(dir) = stack.pop() {
@@ -81,9 +120,6 @@ pub fn scan_root(
                 continue;
             };
             found += 1;
-            if found % 500 == 0 {
-                progress(found);
-            }
             let rel = path
                 .strip_prefix(&root.path)
                 .unwrap_or(&path)
@@ -98,7 +134,6 @@ pub fn scan_root(
             match known.get(&rel) {
                 Some(&(id, s, m)) if s == size && m == mtime => seen.push(id),
                 Some(&(id, _, _)) => {
-                    seen.push(id);
                     let fingerprint = fingerprint(&path, size).unwrap_or_default();
                     changed.push((
                         id,
@@ -120,17 +155,39 @@ pub fn scan_root(
                     });
                 }
             }
+            let pending = new.len() + changed.len();
+            let due = pending >= BATCH || (pending > 0 && last_save.elapsed() >= BATCH_TIME);
+            if due {
+                let (m, c) = save(lib, &mut new, &mut changed, &mut seen, &mut added)?;
+                moved += m;
+                changed_count += c;
+                last_save = Instant::now();
+                progress(ScanProgress {
+                    found,
+                    added: added.len(),
+                });
+            } else if found % 250 == 0 {
+                progress(ScanProgress {
+                    found,
+                    added: added.len(),
+                });
+            }
         }
     }
-    progress(found);
-    let (added, moved, changed, gone) =
-        lib.apply_scan(root_id, &root.name, &new, &changed, &seen)?;
+    let (m, c) = save(lib, &mut new, &mut changed, &mut seen, &mut added)?;
+    moved += m;
+    changed_count += c;
+    progress(ScanProgress {
+        found,
+        added: added.len(),
+    });
+    let (gone, moved_late) = lib.finish_scan(root_id, &root.name, &seen, &added)?;
     Ok(ScanReport {
         found,
-        added,
-        moved,
-        changed,
-        gone,
+        added: added.len() - moved_late,
+        moved: moved + moved_late,
+        changed: changed_count,
+        gone: gone.saturating_sub(moved_late),
         offline: false,
     })
 }
@@ -208,5 +265,33 @@ mod tests {
         scan_root(&mut lib, root, &mut |_| {}).unwrap();
         assert_eq!(lib.query(&Query::default()).unwrap().len(), 2);
         assert!(lib.row(kick).unwrap().unwrap().favorite);
+    }
+
+    #[test]
+    fn big_folders_show_up_while_scanning() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..(BATCH * 2 + 10) {
+            std::fs::write(dir.path().join(format!("hit {i}.wav")), format!("{i}")).unwrap();
+        }
+        let db = tempfile::tempdir().unwrap();
+        let db = db.path().join("library.db");
+        let mut lib = Library::open(&db).unwrap();
+        let root = lib.add_root(dir.path()).unwrap();
+        // The window reads the library on its own connection while the scan
+        // writes.
+        let window = Library::open(&db).unwrap();
+        let mut seen_mid_scan = Vec::new();
+        let mut last = ScanProgress::default();
+        let r = scan_root(&mut lib, root, &mut |p| {
+            if p.added > last.added && p.found < BATCH * 2 + 10 {
+                let rows = window.query(&Query::default()).unwrap();
+                seen_mid_scan.push((p.added, rows.len()));
+            }
+            last = p;
+        })
+        .unwrap();
+        assert_eq!((r.found, r.added), (BATCH * 2 + 10, BATCH * 2 + 10));
+        assert_eq!(seen_mid_scan, vec![(BATCH, BATCH), (BATCH * 2, BATCH * 2)]);
+        assert_eq!(last.added, BATCH * 2 + 10);
     }
 }

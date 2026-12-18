@@ -17,7 +17,7 @@ use soundcrate_core::analysis;
 use soundcrate_core::audio;
 use soundcrate_core::clap::{self, ClapAudio, ClapText};
 use soundcrate_core::db::{Library, Source};
-use soundcrate_core::scan::{self, ScanReport};
+use soundcrate_core::scan::{self, ScanProgress, ScanReport};
 use soundcrate_core::similar::{self, ClassifyOptions, VectorIndex};
 
 use crate::i18n;
@@ -70,7 +70,7 @@ pub enum ModelState {
 pub enum Event {
     Scanning {
         root: i64,
-        found: usize,
+        progress: ScanProgress,
     },
     Scanned {
         root: i64,
@@ -270,8 +270,14 @@ fn library_thread(
         to_scan.sort_unstable();
         to_scan.dedup();
         for id in to_scan {
-            let mut progress = |found| {
-                let _ = ev.send(Event::Scanning { root: id, found });
+            let mut last_added = 0;
+            let mut progress = |progress: ScanProgress| {
+                let _ = ev.send(Event::Scanning { root: id, progress });
+                // New samples can be measured while the rest is still found.
+                if progress.added > last_added {
+                    last_added = progress.added;
+                    let _ = wake_analysis.send(());
+                }
             };
             match scan::scan_root(&mut lib, id, &mut progress) {
                 Ok(report) => {
