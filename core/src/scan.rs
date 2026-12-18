@@ -398,13 +398,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn preserves_utf8_filenames_without_aliasing_other_paths() {
-        use std::os::unix::ffi::OsStrExt;
-
         let dir = tempfile::tempdir().unwrap();
         let name = "Café\\drum.wav";
         std::fs::write(dir.path().join(name), b"good").unwrap();
-        let unrepresentable = std::ffi::OsStr::from_bytes(b"sample-\xff.wav");
-        std::fs::write(dir.path().join(unrepresentable), b"other").unwrap();
+        // The Mac volume rejects non-UTF-8 names before the scanner sees them.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let unrepresentable = std::ffi::OsStr::from_bytes(b"sample-\xff.wav");
+            std::fs::write(dir.path().join(unrepresentable), b"other").unwrap();
+        }
         let mut lib = Library::in_memory().unwrap();
         let root = lib.add_root(dir.path()).unwrap();
         let r = scan_root(&mut lib, root, &mut |_| {}).unwrap();
