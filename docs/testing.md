@@ -47,5 +47,10 @@ computer with a real sample library and a DAW.
 - **Pack covers on real libraries**: packs from Splice, Loopmasters and
   others name their artwork in many ways. Check that the right image shows
   and that big images don't slow the grid.
+- **Big libraries**: with 100,000 samples or more, the window should stay
+  smooth while a scan and the analysis run, and a folder holding many packs
+  should open up into those packs once the scan ends.
+- **Loop or one shot**: melodic one shots and drum fills with a tempo in
+  their name should end up as one shots once analyzed.
 - **Mac permissions**: macOS asks before an app reads Desktop, Documents or
   Downloads. Allow it when it asks.

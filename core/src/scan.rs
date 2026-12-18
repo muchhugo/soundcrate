@@ -2,12 +2,15 @@
 //! files that are new or whose size or modified time changed are read, so a
 //! rescan of a large, unchanged library takes a moment.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Result;
 
+use crate::covers::is_image;
 use crate::db::{Library, NewFile};
+use crate::packs::Tree;
 
 /// File types Soundcrate can play and analyze.
 pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "aif", "aiff", "flac", "mp3", "ogg", "m4a"];
@@ -21,6 +24,8 @@ pub struct ScanReport {
     pub changed: usize,
     pub gone: usize,
     pub offline: bool,
+    /// Samples that went into another pack once the whole folder was seen.
+    pub repacked: usize,
 }
 
 /// How far a scan has got, sent now and then while it runs.
@@ -95,6 +100,21 @@ pub fn scan_root(
         Ok((batch.moved_ids.len(), n))
     };
 
+    let mut tree = Tree::new();
+    // Folders reached through a link, so a link that points back up doesn't
+    // walk the same files forever.
+    let real_root = root
+        .path
+        .canonicalize()
+        .unwrap_or_else(|_| root.path.clone());
+    let mut linked: HashSet<std::path::PathBuf> = HashSet::new();
+    let rel_of = |path: &Path| -> String {
+        path.strip_prefix(&root.path)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+
     let mut stack = vec![root.path.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -113,18 +133,36 @@ pub fn scan_root(
                 stack.push(path);
                 continue;
             }
-            if !is_audio(&path) {
+            if ft.is_symlink() && path.is_dir() {
+                // A link to a folder somewhere else, as people use to keep
+                // packs on another drive. Links into the library itself
+                // would only find the same files twice.
+                if let Ok(real) = path.canonicalize()
+                    && !real.starts_with(&real_root)
+                    && linked.insert(real)
+                {
+                    stack.push(path);
+                }
                 continue;
             }
-            let Ok(meta) = entry.metadata() else {
+            if !is_audio(&path) {
+                if is_image(&path) {
+                    let rel = rel_of(&path);
+                    tree.add_image(rel.rsplit_once('/').map_or("", |(d, _)| d));
+                }
+                continue;
+            }
+            let meta = if ft.is_symlink() {
+                std::fs::metadata(&path)
+            } else {
+                entry.metadata()
+            };
+            let Ok(meta) = meta else {
                 continue;
             };
             found += 1;
-            let rel = path
-                .strip_prefix(&root.path)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = rel_of(&path);
+            tree.add_audio(rel.rsplit_once('/').map_or("", |(d, _)| d));
             let size = meta.len() as i64;
             let mtime = meta
                 .modified()
@@ -181,6 +219,9 @@ pub fn scan_root(
         found,
         added: added.len(),
     });
+    // Only now that every folder is known can packs be told apart from the
+    // folders that hold them.
+    let repacked = lib.set_packs(root_id, &root.name, &tree.packs())?;
     let (gone, moved_late) = lib.finish_scan(root_id, &root.name, &seen, &added)?;
     Ok(ScanReport {
         found,
@@ -189,6 +230,7 @@ pub fn scan_root(
         changed: changed_count,
         gone: gone.saturating_sub(moved_late),
         offline: false,
+        repacked,
     })
 }
 
@@ -265,6 +307,69 @@ mod tests {
         scan_root(&mut lib, root, &mut |_| {}).unwrap();
         assert_eq!(lib.query(&Query::default()).unwrap().len(), 2);
         assert!(lib.row(kick).unwrap().unwrap().favorite);
+    }
+
+    #[test]
+    fn a_folder_of_packs_becomes_many_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            "Vendor/Oracle Pack/One Shots/Kicks/k.wav",
+            "Vendor/Oracle Pack/Loops/l 140.wav",
+            "Vendor/Nebula Kit/Snares/s.wav",
+            "Vendor/Nebula Kit/808s/b.wav",
+            "Funk BR/caixa.wav",
+        ];
+        for (i, f) in files.iter().enumerate() {
+            let p = dir.path().join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, format!("audio {i}")).unwrap();
+        }
+        std::fs::write(dir.path().join("Vendor/Oracle Pack/cover.jpg"), b"img").unwrap();
+        let mut lib = Library::in_memory().unwrap();
+        let root = lib.add_root(dir.path()).unwrap();
+        let r = scan_root(&mut lib, root, &mut |_| {}).unwrap();
+        assert!(r.repacked > 0);
+        let names: Vec<String> = lib.packs().unwrap().into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["Funk BR", "Nebula Kit", "Oracle Pack"]);
+        let oracle = lib
+            .query(&Query {
+                root: Some(root),
+                pack: Some("Vendor/Oracle Pack".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(oracle.len(), 2);
+        // A rescan keeps the packs it found.
+        let again = scan_root(&mut lib, root, &mut |_| {}).unwrap();
+        assert_eq!(again.repacked, 0);
+        // A new file in a known folder goes straight into its pack.
+        std::fs::write(dir.path().join("Vendor/Nebula Kit/Snares/s2.wav"), b"new").unwrap();
+        scan_root(&mut lib, root, &mut |_| {}).unwrap();
+        let nebula = lib
+            .query(&Query {
+                root: Some(root),
+                pack: Some("Vendor/Nebula Kit".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(nebula.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_links_to_folders_elsewhere() {
+        let lib_dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(elsewhere.path().join("Drums")).unwrap();
+        std::fs::write(elsewhere.path().join("Drums/k.wav"), b"k").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), lib_dir.path().join("External Pack")).unwrap();
+        // A link back into the library is not walked twice.
+        std::os::unix::fs::symlink(lib_dir.path(), lib_dir.path().join("loop")).unwrap();
+        let mut lib = Library::in_memory().unwrap();
+        let root = lib.add_root(lib_dir.path()).unwrap();
+        let r = scan_root(&mut lib, root, &mut |_| {}).unwrap();
+        assert_eq!(r.found, 1);
+        assert_eq!(lib.packs().unwrap()[0].name, "External Pack");
     }
 
     #[test]

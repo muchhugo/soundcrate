@@ -7,6 +7,7 @@ pub mod audio;
 pub mod clap;
 pub mod covers;
 pub mod db;
+pub mod packs;
 pub mod scan;
 pub mod similar;
 pub mod stretch;

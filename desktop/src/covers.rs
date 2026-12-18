@@ -14,11 +14,11 @@ use crate::engine;
 /// retina screen.
 const SIDE: u32 = 320;
 
-/// Packs are told apart by their library folder and name.
+/// Packs are told apart by their library folder and their folder in it.
 pub type PackKey = (i64, String);
 
 pub fn key(p: &Pack) -> PackKey {
-    (p.root_id, p.name.clone())
+    (p.root_id, p.rel.clone())
 }
 
 fn cache_dir() -> PathBuf {

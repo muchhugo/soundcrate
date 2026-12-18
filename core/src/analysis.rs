@@ -55,6 +55,10 @@ pub struct Analysis {
     pub duration_secs: f32,
     /// Loop or one shot, judged from the sound.
     pub is_loop: bool,
+    /// How sure the sound is a loop: above [`LOOP_THRESHOLD`] it is one.
+    /// What the name says can add to it later.
+    #[serde(default)]
+    pub loop_score: f32,
     /// Only for loops with a clear beat, folded into 70..180.
     pub bpm: Option<f32>,
     /// Only when the sound is tonal enough.
@@ -91,6 +95,7 @@ pub fn analyze(audio: &MonoAudio) -> Analysis {
     let mut out = Analysis {
         duration_secs,
         is_loop: false,
+        loop_score: 0.0,
         bpm: None,
         key: None,
         root_note: None,
@@ -127,7 +132,8 @@ pub fn analyze(audio: &MonoAudio) -> Analysis {
     out.brightness_hz = mean_centroid(&onset_spec);
     let fps = RATE as f32 / ONSET_HOP as f32;
     let rhythm = rhythm(&spectral_flux(&onset_spec), fps);
-    out.is_loop = judge_loop(&y, duration_secs, &rhythm);
+    out.loop_score = loop_score(&y, duration_secs, &rhythm);
+    out.is_loop = out.loop_score > LOOP_THRESHOLD;
     if out.is_loop {
         out.bpm = rhythm.bpm.map(|b| snap_to_bars(b, duration_secs));
     }
@@ -537,21 +543,35 @@ fn count_onsets(o: &[f64]) -> usize {
 
 /// Scores the evidence for a loop: a regular beat, sound still going at the end,
 /// energy spread over the whole file, and length.
-fn judge_loop(y: &[f32], duration: f32, rhythm: &Rhythm) -> bool {
+/// A sound whose [`Analysis::loop_score`] is above this is a loop.
+pub const LOOP_THRESHOLD: f32 = 1.0;
+
+/// Scores how much a sound behaves like a loop: cut at a bar line, with a
+/// steady beat, energy all the way through and a length of whole bars.
+/// Melodic one shots and drum fills have a beat too, but they ring out at the
+/// end and their length doesn't fit whole bars.
+fn loop_score(y: &[f32], duration: f32, rhythm: &Rhythm) -> f32 {
     if duration < 1.2 {
-        return false;
+        return -5.0;
     }
     let peak = y.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
     if peak <= 0.0 {
-        return false;
+        return -5.0;
     }
     let mut score = 0.0f32;
 
     let end_peak = y[y.len() * 9 / 10..]
         .iter()
         .fold(0.0f32, |m, &s| m.max(s.abs()));
-    // A loop is cut at a bar line, often mid-sound; a one shot fades out.
-    score += if end_peak >= 0.03 * peak { 1.0 } else { -0.5 };
+    // A loop is cut at a bar line, often mid-sound; a one shot fades out,
+    // and one that rings down to silence almost never loops.
+    score += if end_peak >= 0.03 * peak {
+        1.0
+    } else if end_peak >= 0.01 * peak {
+        -0.5
+    } else {
+        -1.0
+    };
 
     if rhythm.onsets >= 3 && rhythm.periodicity >= MIN_PERIODICITY {
         score += 2.0;
@@ -584,7 +604,28 @@ fn judge_loop(y: &[f32], duration: f32, rhythm: &Rhythm) -> bool {
     } else if duration < 2.0 {
         score -= 0.5;
     }
-    score > 1.0
+
+    // Loops are whole bars long. Only a measured tempo can say so here; the
+    // tempo in the name is weighed when the result is saved.
+    if let Some(bpm) = rhythm.bpm {
+        score += if fits_bars(duration, bpm) { 1.0 } else { -1.0 };
+    }
+    score
+}
+
+/// True when `duration` is a whole number of bars (1, 2, 4, 8 or 16 bars of
+/// 4/4) at `bpm`, or at half or double it, since a measured tempo can be
+/// off by an octave.
+pub fn fits_bars(duration: f32, bpm: f32) -> bool {
+    if duration <= 0.0 || bpm <= 0.0 {
+        return false;
+    }
+    [bpm, bpm / 2.0, bpm * 2.0].iter().any(|&t| {
+        let beats = duration * t / 60.0;
+        [4.0f32, 8.0, 16.0, 32.0, 64.0]
+            .iter()
+            .any(|&b| (beats - b).abs() / b < 0.025)
+    })
 }
 
 /// Loops are usually whole bars long: when the length fits a whole number of
@@ -1050,6 +1091,60 @@ mod tests {
         assert!((fast.bpm.expect("tempo") - 170.0).abs() <= 2.0, "{fast:?}");
         let slow = analyze(&mono(click_track(80.0, 6.0)));
         assert!((slow.bpm.expect("tempo") - 80.0).abs() <= 2.0, "{slow:?}");
+    }
+
+    /// Plucked notes on a grid that then ring out, like a melodic one shot
+    /// or a drum fill that ends on a crash.
+    fn phrase(bpm: f32, notes: &[f32], step_beats: f32, seconds: f32, decay: f32) -> Vec<f32> {
+        let mut out = vec![0.0f32; secs(seconds)];
+        let step = 60.0 / bpm * step_beats;
+        for (n, &hz) in notes.iter().enumerate() {
+            let at = secs(n as f32 * step);
+            for (j, s) in out.iter_mut().enumerate().skip(at) {
+                let t = (j - at) as f32 / SR as f32;
+                let tone = if hz > 0.0 {
+                    (TAU * hz * t).sin()
+                } else {
+                    // Noise hit, for drums.
+                    ((j as u32).wrapping_mul(2_654_435_761) >> 16) as f32 / 32_768.0 - 1.0
+                };
+                *s += 0.3 * (-decay * t).exp() * tone;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn melodic_one_shot_with_a_beat_is_not_a_loop() {
+        // Four eighth notes at 140 BPM, then the last one rings out. 2.6 s is
+        // no whole number of bars at 140.
+        let x = phrase(140.0, &[261.63, 311.13, 392.0, 466.16], 0.5, 2.6, 6.0);
+        let a = analyze(&mono(x));
+        assert!(!a.is_loop, "{a:?}");
+    }
+
+    #[test]
+    fn drum_fill_into_a_crash_is_not_a_loop() {
+        // Sixteenth-note hits for one beat, then a long noisy tail.
+        let mut x = phrase(140.0, &[0.0, 0.0, 0.0, 0.0], 0.25, 2.5, 30.0);
+        let crash = phrase(140.0, &[0.0], 1.0, 2.5 - 60.0 / 140.0, 2.2);
+        let at = secs(60.0 / 140.0);
+        for (j, v) in crash.into_iter().enumerate() {
+            if let Some(s) = x.get_mut(at + j) {
+                *s += v;
+            }
+        }
+        let a = analyze(&mono(x));
+        assert!(!a.is_loop, "{a:?}");
+    }
+
+    #[test]
+    fn whole_bars_fit() {
+        assert!(fits_bars(60.0 / 140.0 * 8.0, 140.0));
+        assert!(fits_bars(60.0 / 140.0 * 8.0, 70.0));
+        assert!(fits_bars(2.0, 120.0));
+        assert!(!fits_bars(2.6, 140.0));
+        assert!(!fits_bars(1.3, 120.0));
     }
 
     #[test]

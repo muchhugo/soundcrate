@@ -35,6 +35,8 @@ const MINI_WAVE_W: f32 = 150.0;
 const NARROW_W: f32 = 1180.0;
 /// Space between the window's edge and the page.
 const PAGE_X: f32 = 24.0;
+/// Width of a pack's cover card, with the gap after it.
+const PACK_CARD_W: f32 = 192.0;
 
 /// BPM ranges the filter panel offers.
 const BPMS: [(Option<f32>, Option<f32>, &str); 6] = [
@@ -277,14 +279,22 @@ fn bpm_text(lo: Option<f32>, hi: Option<f32>) -> String {
 
 impl Browser {
     /// A pack's cover, or its initials on a flat colour when it has none.
-    fn cover(&self, root: i64, pack: &str, side: f32) -> AnyElement {
-        if let Some(path) = self.cover_of(root, pack) {
+    fn cover(&self, root: i64, pack_dir: &str, side: f32) -> AnyElement {
+        if let Some(path) = self.cover_of(root, pack_dir) {
             return img(path.clone())
                 .size(px(side))
                 .flex_none()
                 .rounded(px(3.0))
                 .into_any_element();
         }
+        let pack = match pack_dir.rsplit('/').next() {
+            Some(last) if !last.is_empty() => last,
+            _ => self
+                .roots
+                .iter()
+                .find(|r| r.id == root)
+                .map_or("", |r| r.name.as_str()),
+        };
         let (bg, fg) = COVERS[covers::color_index(pack, COVERS.len())];
         div()
             .size(px(side))
@@ -623,7 +633,10 @@ impl Browser {
         match &self.place {
             Place::All => t(lang, "sounds").into(),
             Place::Packs => t(lang, "packs").into(),
-            Place::Pack { name, .. } => name.to_string(),
+            Place::Pack { dir, .. } => self
+                .open_pack_info()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| dir.rsplit('/').next().unwrap_or_default().to_string()),
             Place::Favorites => t(lang, "favorites").into(),
             Place::Recent => t(lang, "recent").into(),
             Place::Duplicates => t(lang, "duplicates").into(),
@@ -644,8 +657,8 @@ impl Browser {
 
     fn page_header(&self, packs_page: bool, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.lang;
-        if let Place::Pack { root, name } = &self.place {
-            return self.pack_header(*root, name, cx).into_any_element();
+        if let Place::Pack { root, dir } = &self.place {
+            return self.pack_header(*root, dir, cx).into_any_element();
         }
         let subtitle = if packs_page {
             count(lang, self.packs.len() as i64, "pack", "packs")
@@ -685,7 +698,7 @@ impl Browser {
             .into_any_element()
     }
 
-    fn pack_header(&self, root: i64, name: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn pack_header(&self, root: i64, pack_dir: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang;
         let pack = self.open_pack_info();
         let mut facts = vec![count(
@@ -712,7 +725,7 @@ impl Browser {
             .px(px(PAGE_X))
             .pt_5()
             .pb_4()
-            .child(self.cover(root, name, 148.0))
+            .child(self.cover(root, pack_dir, 148.0))
             .child(
                 div()
                     .flex_1()
@@ -733,7 +746,7 @@ impl Browser {
                             .font_weight(FontWeight::BOLD)
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(name.to_string()),
+                            .child(self.page_title()),
                     )
                     .child(
                         div()
@@ -1190,10 +1203,18 @@ impl Browser {
             _ => DIM,
         };
         let inst = row.instrument.as_deref().map(|i| label(lang, i));
-        let place_text = if row.folder.is_empty() || row.folder == row.pack {
+        // The folder inside the pack, or the pack when the file sits in it.
+        let inner = if row.pack_dir.is_empty() {
+            row.folder.as_str()
+        } else {
+            row.folder
+                .strip_prefix(row.pack_dir.as_str())
+                .map_or(row.folder.as_str(), |f| f.trim_start_matches('/'))
+        };
+        let place_text = if inner.is_empty() {
             row.pack.clone()
         } else {
-            row.folder.clone()
+            format!("{} / {inner}", row.pack)
         };
         // Scores show relative to the best match, since raw similarity
         // between a phrase and a sound is small even for a good match.
@@ -1235,7 +1256,7 @@ impl Browser {
                     .relative()
                     .flex_none()
                     .size(px(40.0))
-                    .child(self.cover(row.root_id, &row.pack, 40.0))
+                    .child(self.cover(row.root_id, &row.pack_dir, 40.0))
                     .child(
                         div()
                             .absolute()
@@ -1362,14 +1383,21 @@ impl Browser {
             )
     }
 
-    fn packs_grid(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.lang;
+    /// Packs whose name has the search text, by their place in `packs`.
+    fn shown_packs(&self) -> Vec<usize> {
         let needle = self.query.text.trim().to_lowercase();
-        let packs: Vec<_> = self
-            .packs
+        self.packs
             .iter()
-            .filter(|p| needle.is_empty() || p.name.to_lowercase().contains(&needle))
-            .collect();
+            .enumerate()
+            .filter(|(_, p)| needle.is_empty() || p.name.to_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The pack covers, a row of them at a time, so only the rows on screen
+    /// are drawn even with thousands of packs.
+    fn packs_grid(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let packs = self.shown_packs();
         if packs.is_empty() {
             return div()
                 .flex_1()
@@ -1377,50 +1405,68 @@ impl Browser {
                 .items_center()
                 .justify_center()
                 .text_color(rgb(DIM))
-                .child(t(lang, "no_packs"))
+                .child(t(self.lang, "no_packs"))
                 .into_any_element();
         }
-        let mut grid = div().flex().flex_wrap().gap_4().px(px(PAGE_X - 8.0)).pb_6();
-        for (i, p) in packs.iter().enumerate() {
-            let (root, name) = (p.root_id, p.name.clone());
-            grid = grid.child(
-                div()
-                    .id(("pack", i))
-                    .w(px(176.0))
-                    .p_2()
-                    .rounded(px(4.0))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(ROW_HOVER)))
-                    .child(self.cover(p.root_id, &p.name, 160.0))
-                    .child(
-                        div()
-                            .pt_1()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(p.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(DIM))
-                            .child(count(lang, p.files, "sample", "samples")),
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.open_pack(root, &name, cx)
-                    })),
-            );
-        }
+        let cols = ((width - 2.0 * (PAGE_X - 8.0)) / PACK_CARD_W)
+            .floor()
+            .max(1.0) as usize;
+        let lines = packs.len().div_ceil(cols);
+        uniform_list(
+            "packs-grid",
+            lines,
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let packs = this.shown_packs();
+                range
+                    .map(|line| {
+                        let mut row = div().flex().gap_4().px(px(PAGE_X - 8.0)).pb_4();
+                        for &pi in packs.iter().skip(line * cols).take(cols) {
+                            row = row.child(this.pack_card(pi, cx));
+                        }
+                        row.into_any_element()
+                    })
+                    .collect::<Vec<AnyElement>>()
+            }),
+        )
+        .track_scroll(&self.packs_scroll)
+        .flex_1()
+        .into_any_element()
+    }
+
+    fn pack_card(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.lang;
+        let p = &self.packs[i];
+        let (root, rel) = (p.root_id, p.rel.clone());
         div()
-            .id("packs-grid")
-            .flex_1()
-            .overflow_y_scroll()
-            .child(grid)
+            .id(("pack", i))
+            .w(px(176.0))
+            .p_2()
+            .rounded(px(4.0))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(ROW_HOVER)))
+            .child(self.cover(p.root_id, &p.rel, 160.0))
+            .child(
+                div()
+                    .pt_1()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(p.name.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(count(lang, p.files, "sample", "samples")),
+            )
+            .on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| this.open_pack(root, &rel, cx)),
+            )
             .into_any_element()
     }
 
@@ -1549,7 +1595,7 @@ impl Browser {
         let playing = self.player.is_playing() && self.playing == Some(id);
         let prepared_here = self.prepared.as_ref().is_some_and(|p| p.id == id);
 
-        let (root, pack) = (row.root_id, row.pack.clone());
+        let (root, pack) = (row.root_id, row.pack_dir.clone());
         let name_col = div()
             .w(px(220.0))
             .flex_none()
@@ -1651,7 +1697,7 @@ impl Browser {
             .px_4()
             .pt_3()
             .pb_2()
-            .child(self.cover(row.root_id, &row.pack, 56.0))
+            .child(self.cover(row.root_id, &row.pack_dir, 56.0))
             .child(name_col)
             .child(play)
             .child(self.waveform(cx))
@@ -2156,7 +2202,14 @@ impl Render for Browser {
         let body = if no_library {
             self.empty(cx).into_any_element()
         } else if packs_page {
-            self.packs_grid(cx).into_any_element()
+            let width = f32::from(window.viewport_size().width)
+                - 224.0
+                - if self.filter_panel && !self.narrow {
+                    272.0
+                } else {
+                    0.0
+                };
+            self.packs_grid(width, cx).into_any_element()
         } else if self.rows.is_empty() {
             self.empty(cx).into_any_element()
         } else {

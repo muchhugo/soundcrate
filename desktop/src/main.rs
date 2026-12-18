@@ -68,10 +68,10 @@ pub enum Place {
     All,
     /// The grid of pack covers.
     Packs,
-    /// One pack's samples.
+    /// One pack's samples: its library folder and its folder in it.
     Pack {
         root: i64,
-        name: SharedString,
+        dir: SharedString,
     },
     Favorites,
     Recent,
@@ -160,10 +160,34 @@ pub struct Browser {
     pub prepared: Option<Prepared>,
     handle_press: bool,
     pub scroll: UniformListScrollHandle,
+    pub packs_scroll: UniformListScrollHandle,
     pub focus: FocusHandle,
     pub scanning: Option<(i64, soundcrate_core::scan::ScanProgress)>,
     last_reload: Instant,
     reload_pending: bool,
+    /// Where each sample is in `rows`, by id.
+    row_pos: HashMap<i64, usize>,
+    /// The sidebar and the counts are read in the background, at most every
+    /// so often, since with a big library they take a while.
+    sidebar_pending: bool,
+    sidebar_busy: bool,
+    last_sidebar: Instant,
+    stats_busy: bool,
+    last_stats: Instant,
+    /// Vectors that arrived while the index was being read elsewhere; they
+    /// go in once it is free, so the whole index isn't copied for them.
+    vector_backlog: Vec<(i64, Vec<f32>)>,
+    /// A sample whose similar sounds were asked for before the AI heard it.
+    pub hearing: Option<(i64, String)>,
+}
+
+/// What the sidebar shows, read in one go.
+struct Sidebar {
+    roots: Vec<Root>,
+    collections: Vec<Collection>,
+    instruments: Vec<(String, i64)>,
+    genres: Vec<(String, i64)>,
+    packs: Vec<Pack>,
 }
 
 impl Browser {
@@ -263,11 +287,22 @@ impl Browser {
             prepared: None,
             handle_press: false,
             scroll: UniformListScrollHandle::new(),
+            packs_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             scanning: None,
             last_reload: Instant::now(),
             reload_pending: false,
+            row_pos: HashMap::new(),
+            sidebar_pending: false,
+            sidebar_busy: false,
+            last_sidebar: Instant::now(),
+            stats_busy: false,
+            last_stats: Instant::now(),
+            vector_backlog: Vec::new(),
+            hearing: None,
         };
+        // The folders show at once; packs and counts follow.
+        this.roots = this.lib.roots().unwrap_or_default();
         this.refresh_sidebar();
         this.find_covers(cx);
         this.load_index(cx);
@@ -342,12 +377,7 @@ impl Browser {
                     self.refresh_sidebar();
                     reload = true;
                 }
-                Event::Embedded(vecs) => {
-                    let index = Arc::make_mut(&mut self.index);
-                    for (id, v) in vecs {
-                        index.insert(id, &v);
-                    }
-                }
+                Event::Embedded(vecs) => self.vector_backlog.extend(vecs),
                 Event::Model(state) => self.model = state,
                 Event::TextVector { query, result } => match result {
                     Ok(vector) => {
@@ -372,24 +402,43 @@ impl Browser {
                     }
                     Err(_) => self.status = t(self.lang, "need_model").into(),
                 },
+                Event::Heard { id, result } => {
+                    if let Some((wanted, name)) = self.hearing.take() {
+                        if wanted != id {
+                            self.hearing = Some((wanted, name));
+                        } else {
+                            match result {
+                                Ok(vector) => {
+                                    self.status = SharedString::default();
+                                    self.show_similar(id, name, vector, cx);
+                                }
+                                Err(_) => self.status = t(self.lang, "cant_hear").into(),
+                            }
+                        }
+                    }
+                }
                 Event::Error(e) => self.status = e.into(),
             }
         }
-        if let Ok(s) = self.lib.stats()
-            && s != self.stats
-        {
-            self.stats = s;
-            changed = true;
+        // A list being ranked holds the index; copying all of it for a few
+        // new vectors would stall the window, so they wait their turn.
+        if !self.vector_backlog.is_empty() && Arc::strong_count(&self.index) == 1 {
+            let index = Arc::make_mut(&mut self.index);
+            for (id, v) in self.vector_backlog.drain(..) {
+                index.insert(id, &v);
+            }
         }
-        // While analysis runs, reading the list again every moment would
-        // make it jump; every few seconds is enough.
+        self.load_sidebar(cx);
+        self.load_stats(cx);
+        // While the library is being read and analyzed, reading the list
+        // again every moment would make it jump and keep the computer busy.
+        // A big list waits longer between reads.
         if reload {
             self.reload_pending = true;
-        }
-        if reload {
             self.find_covers(cx);
         }
-        if self.reload_pending && self.last_reload.elapsed() > Duration::from_secs(3) {
+        let every = Duration::from_secs((self.rows.len() as u64 / 20_000).clamp(3, 12));
+        if self.reload_pending && self.last_reload.elapsed() > every {
             self.reload(cx);
         }
         if changed || self.player.is_playing() {
@@ -397,12 +446,78 @@ impl Browser {
         }
     }
 
+    /// Asks for the sidebar to be read again soon, in the background.
     pub fn refresh_sidebar(&mut self) {
-        self.roots = self.lib.roots().unwrap_or_default();
-        self.collections = self.lib.collections().unwrap_or_default();
-        self.instruments = self.lib.facet("instrument").unwrap_or_default();
-        self.genres = self.lib.facet("genre").unwrap_or_default();
-        self.packs = self.lib.packs().unwrap_or_default();
+        self.sidebar_pending = true;
+    }
+
+    fn load_sidebar(&mut self, cx: &mut Context<Self>) {
+        // While a scan adds samples, every two seconds is plenty.
+        let wait = if self.scanning.is_some() {
+            Duration::from_secs(2)
+        } else {
+            Duration::ZERO
+        };
+        if !self.sidebar_pending || self.sidebar_busy || self.last_sidebar.elapsed() < wait {
+            return;
+        }
+        self.sidebar_pending = false;
+        self.sidebar_busy = true;
+        let db = self.db_path.clone();
+        let task = cx.background_spawn(async move {
+            let lib = Library::open(&db).ok()?;
+            Some(Sidebar {
+                roots: lib.roots().unwrap_or_default(),
+                collections: lib.collections().unwrap_or_default(),
+                instruments: lib.facet("instrument").unwrap_or_default(),
+                genres: lib.facet("genre").unwrap_or_default(),
+                packs: lib.packs().unwrap_or_default(),
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let sidebar = task.await;
+            this.update(cx, |this, cx| {
+                this.sidebar_busy = false;
+                this.last_sidebar = Instant::now();
+                if let Some(s) = sidebar {
+                    this.roots = s.roots;
+                    this.collections = s.collections;
+                    this.instruments = s.instruments;
+                    this.genres = s.genres;
+                    let old = std::mem::replace(&mut this.packs, s.packs);
+                    cx.background_spawn(async move { drop(old) }).detach();
+                    this.find_covers(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the counts of samples, analyzed and heard, about once a second.
+    fn load_stats(&mut self, cx: &mut Context<Self>) {
+        if self.stats_busy || self.last_stats.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.stats_busy = true;
+        let db = self.db_path.clone();
+        let task = cx.background_spawn(async move { Library::open(&db).ok()?.stats().ok() });
+        cx.spawn(async move |this, cx| {
+            let stats = task.await;
+            this.update(cx, |this, cx| {
+                this.stats_busy = false;
+                this.last_stats = Instant::now();
+                if let Some(s) = stats
+                    && s != this.stats
+                {
+                    this.stats = s;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Looks for the covers of packs that haven't been looked at yet, in the
@@ -436,9 +551,9 @@ impl Browser {
         .detach();
     }
 
-    /// The cover of the pack a sample is in.
-    pub fn cover_of(&self, root: i64, pack: &str) -> Option<&PathBuf> {
-        self.covers.get(&(root, pack.to_string()))?.as_ref()
+    /// The cover of a pack, by its library folder and its folder in it.
+    pub fn cover_of(&self, root: i64, pack_dir: &str) -> Option<&PathBuf> {
+        self.covers.get(&(root, pack_dir.to_string()))?.as_ref()
     }
 
     /// Reads the short waveforms of these rows if they aren't read yet.
@@ -523,21 +638,29 @@ impl Browser {
             }
             Place::Root(id) => q.root = Some(*id),
             Place::Collection(id) => q.collection = Some(*id),
-            Place::Pack { root, name } => {
+            Place::Pack { root, dir } => {
                 q.root = Some(*root);
-                q.pack = Some(name.to_string());
+                q.pack = Some(dir.to_string());
             }
             Place::All | Place::Packs | Place::Duplicates => {}
         }
         let vector: Option<Vec<f32>> = match &self.mode {
             Mode::Normal => None,
-            Mode::Similar { id, .. } => self.index.get(*id).map(<[f32]>::to_vec),
+            Mode::Similar { id, .. } => self.vector_of(*id),
             Mode::File { vector, .. } | Mode::Phrase { vector, .. } => Some(vector.clone()),
         };
         if vector.is_some() {
             // Ranking replaces the text search and the sort order.
             q.text.clear();
             q.limit = None;
+        }
+        if matches!(self.mode, Mode::Similar { .. }) {
+            // Sounds like this one anywhere in the library, not only in the
+            // pack or folder it was found in. The filters still apply.
+            q.root = None;
+            q.pack = None;
+            q.collection = None;
+            q.favorites = false;
         }
         let exclude = match &self.mode {
             Mode::Similar { id, .. } => Some(*id),
@@ -551,15 +674,17 @@ impl Browser {
                 let ids: Vec<i64> = groups.into_iter().flatten().collect();
                 return Ok::<_, anyhow::Error>((lib.rows(&ids)?, HashMap::new()));
             }
-            let rows = lib.query(&q)?;
             let Some(v) = vector else {
-                return Ok((rows, HashMap::new()));
+                return Ok((lib.query(&q)?, HashMap::new()));
             };
-            let by_id: HashMap<i64, Row> = rows.into_iter().map(|r| (r.id, r)).collect();
+            // The closest sounds first, then only those are read; asking
+            // for more than shown, since filters may drop some.
+            let nearest = index.nearest(&v, SIMILAR_RESULTS * 4, exclude);
+            q.ids = Some(nearest.iter().map(|(id, _)| *id).collect());
+            let by_id: HashMap<i64, Row> = lib.query(&q)?.into_iter().map(|r| (r.id, r)).collect();
             let mut out = Vec::new();
             let mut scores = HashMap::new();
-            // Ask for more than shown, since filters may drop some.
-            for (id, s) in index.nearest(&v, SIMILAR_RESULTS * 4, exclude) {
+            for (id, s) in nearest {
                 if let Some(r) = by_id.get(&id) {
                     out.push(r.clone());
                     scores.insert(id, s);
@@ -578,7 +703,11 @@ impl Browser {
                 }
                 match result {
                     Ok((rows, scores)) => {
-                        this.rows = rows;
+                        this.row_pos = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+                        // Freeing a list of a few hundred thousand rows
+                        // takes a moment; not on the window's time.
+                        let old = std::mem::replace(&mut this.rows, rows);
+                        cx.background_spawn(async move { drop(old) }).detach();
                         this.scores = scores;
                         this.loaded = true;
                     }
@@ -592,12 +721,16 @@ impl Browser {
     }
 
     pub fn row_index(&self, id: i64) -> Option<usize> {
-        self.rows.iter().position(|r| r.id == id)
+        self.row_pos
+            .get(&id)
+            .copied()
+            .filter(|&i| self.rows.get(i).is_some_and(|r| r.id == id))
     }
 
     pub fn selected_row(&self) -> Option<&Row> {
         self.selected
-            .and_then(|id| self.rows.iter().find(|r| r.id == id))
+            .and_then(|id| self.row_index(id))
+            .and_then(|i| self.rows.get(i))
     }
 
     fn search_event(&mut self, ev: &InputEvent, cx: &mut Context<Self>) {
@@ -680,11 +813,11 @@ impl Browser {
         }
     }
 
-    pub fn open_pack(&mut self, root: i64, name: &str, cx: &mut Context<Self>) {
+    pub fn open_pack(&mut self, root: i64, dir: &str, cx: &mut Context<Self>) {
         self.set_place(
             Place::Pack {
                 root,
-                name: name.to_string().into(),
+                dir: dir.to_string().into(),
             },
             cx,
         );
@@ -693,10 +826,10 @@ impl Browser {
     /// The pack the window shows, when it shows one.
     pub fn open_pack_info(&self) -> Option<&Pack> {
         match &self.place {
-            Place::Pack { root, name } => self
+            Place::Pack { root, dir } => self
                 .packs
                 .iter()
-                .find(|p| p.root_id == *root && p.name == name.as_ref()),
+                .find(|p| p.root_id == *root && p.rel == dir.as_ref()),
             _ => None,
         }
     }
@@ -751,7 +884,7 @@ impl Browser {
     }
 
     pub fn play(&mut self, id: i64, cx: &mut Context<Self>) {
-        let Some(row) = self.rows.iter().find(|r| r.id == id).cloned() else {
+        let Some(row) = self.row_index(id).and_then(|i| self.rows.get(i)).cloned() else {
             return;
         };
         let adjust = self.adjustment(&row);
@@ -892,7 +1025,7 @@ impl Browser {
             .find(|r| r.id == id)
             .is_some_and(|r| r.favorite);
         if self.lib.set_favorite(id, on).is_ok() {
-            if let Some(r) = self.rows.iter_mut().find(|r| r.id == id) {
+            if let Some(r) = self.row_index(id).and_then(|i| self.rows.get_mut(i)) {
                 r.favorite = on;
             }
             if self.place == Place::Favorites {
@@ -902,24 +1035,49 @@ impl Browser {
         }
     }
 
+    /// A sample's vector, from the index or among those still waiting to go
+    /// in.
+    fn vector_of(&self, id: i64) -> Option<Vec<f32>> {
+        self.index.get(id).map(<[f32]>::to_vec).or_else(|| {
+            self.vector_backlog
+                .iter()
+                .rev()
+                .find(|(i, _)| *i == id)
+                .map(|(_, v)| v.clone())
+        })
+    }
+
     pub fn find_similar(&mut self, id: i64, cx: &mut Context<Self>) {
-        if self.index.get(id).is_none() {
-            self.status = if self.model == ModelState::Ready {
-                t(self.lang, "not_heard_yet")
-            } else {
-                t(self.lang, "need_model")
-            }
-            .into();
-            cx.notify();
+        let row = self.row_index(id).and_then(|i| self.rows.get(i));
+        let name = row.map(|r| r.name.clone()).unwrap_or_default();
+        if let Some(v) = self.vector_of(id) {
+            self.show_similar(id, name, v, cx);
             return;
         }
-        let name = self
-            .rows
-            .iter()
-            .find(|r| r.id == id)
-            .map(|r| r.name.clone())
-            .unwrap_or_default();
+        // Not heard yet: hear it now, ahead of the rest.
+        if self.model == ModelState::Ready
+            && let (Some(engine), Some(path)) = (&self.engine, row.map(|r| r.path.clone()))
+        {
+            engine.embed_sample(id, path);
+            self.status = format!("{} {name}…", t(self.lang, "hearing")).into();
+            self.hearing = Some((id, name));
+        } else {
+            self.status = match self.model {
+                // Still on its way: say so rather than send to Settings.
+                ModelState::Loading | ModelState::Downloading(..) => t(self.lang, "models_loading"),
+                _ => t(self.lang, "need_model"),
+            }
+            .into();
+        }
+        cx.notify();
+    }
+
+    fn show_similar(&mut self, id: i64, name: String, vector: Vec<f32>, cx: &mut Context<Self>) {
+        if self.index.get(id).is_none() {
+            self.vector_backlog.push((id, vector));
+        }
         self.mode = Mode::Similar { id, name };
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.reload(cx);
     }
 
@@ -1046,7 +1204,7 @@ impl Browser {
     fn refresh_row(&mut self, id: i64) {
         if let (Some(fresh), Some(slot)) = (
             self.lib.row(id).ok().flatten(),
-            self.rows.iter_mut().find(|r| r.id == id),
+            self.row_index(id).and_then(|i| self.rows.get_mut(i)),
         ) {
             *slot = fresh;
         }

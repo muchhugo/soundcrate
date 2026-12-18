@@ -23,7 +23,8 @@ on click and lets you drag them straight into your DAW.
   in English and Portuguese.
 - **Listens**: measures length, BPM, key, root note, loudness and brightness,
   and with the AI model, turns every sound into a vector.
-- **Similar sounds**: the ≈ button lists the closest sounds in the library.
+- **Similar sounds**: the ≈ button lists the closest sounds in the whole
+  library; a sound the AI hasn't reached yet is heard on the spot.
   You can also search by a phrase ("dark dry kick", "lofi piano loop") or drop
   any audio file on the window to find sounds like it.
 - **Suggests labels**: sounds with no name to go by get an instrument and
@@ -33,8 +34,10 @@ on click and lets you drag them straight into your DAW.
   sounds with a short waveform on each row, and a filter panel (type, BPM,
   key and compatible keys, instrument, genre). Back and forward buttons,
   favorites, collections, recent and duplicates.
-- **Packs**: every first folder in your library is a pack, shown in a grid
-  with its cover. The cover is the image that came with the pack
+- **Packs**: Soundcrate works out which folders are packs, also inside a
+  folder that holds many packs (a label's folder, Splice's `sounds/packs`,
+  a "Drum Kits" folder). Folders such as `Drums`, `Loops` or `140 BPM` stay
+  parts of their pack. Packs show in a grid with their cover. The cover is the image that came with the pack
   (`cover.jpg`, `artwork.png`, an image named like the pack, or one in an
   `Artwork` folder); packs without one get their initials on a flat colour.
 - **Preview and drag**: plays on click, with the waveform. Select part of the

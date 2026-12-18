@@ -14,7 +14,7 @@ use crate::analysis::Analysis;
 use crate::tags::{self, Kind, NameTags};
 
 /// Bump when the analysis changes, so old results are redone in the background.
-pub const ANALYSIS_VERSION: i64 = 1;
+pub const ANALYSIS_VERSION: i64 = 2;
 
 /// Where a value came from, weakest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,7 +75,10 @@ pub struct Row {
     pub name: String,
     /// Folders between the root and the file.
     pub folder: String,
+    /// The pack's name, and its folder inside the library folder ("" when
+    /// the library folder itself is the pack).
     pub pack: String,
+    pub pack_dir: String,
     pub ext: String,
     pub instrument: Option<String>,
     pub instrument_src: Option<Source>,
@@ -115,6 +118,7 @@ pub struct Query {
     pub instrument: Option<String>,
     pub kind: Option<Kind>,
     pub genre: Option<String>,
+    /// A pack's folder inside the library folder; set `root` with it.
     pub pack: Option<String>,
     pub bpm_min: Option<f32>,
     pub bpm_max: Option<f32>,
@@ -126,14 +130,18 @@ pub struct Query {
     pub collection: Option<i64>,
     pub sort: Sort,
     pub limit: Option<usize>,
+    /// Only these samples, as when ranking by similarity.
+    pub ids: Option<Vec<i64>>,
 }
 
-/// A sample pack: the first folder inside a library folder, or the library
-/// folder itself for the files that sit right in it.
+/// A sample pack: a folder inside a library folder that [`crate::packs`]
+/// found to be one, or the library folder itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pack {
     pub root_id: i64,
     pub name: String,
+    /// The pack's folder inside the library folder, "" for the library folder.
+    pub rel: String,
     /// Where the pack's files are, to look for its cover.
     pub dir: PathBuf,
     pub files: i64,
@@ -177,6 +185,7 @@ CREATE TABLE IF NOT EXISTS files (
     name TEXT NOT NULL,
     folder TEXT NOT NULL,
     pack TEXT NOT NULL,
+    pack_dir TEXT NOT NULL DEFAULT '',
     ext TEXT NOT NULL,
     size INTEGER NOT NULL,
     mtime INTEGER NOT NULL,
@@ -233,7 +242,8 @@ SELECT f.id, f.root_id, r.path, f.rel_path, f.name, f.folder, f.pack, f.ext,
        f.instrument, f.instrument_src, f.instrument_conf, f.kind, f.bpm,
        f.key_tonic, f.key_minor, f.genre, f.genre_src,
        a.root_note, a.duration, a.loudness, a.brightness,
-       (fav.file_id IS NOT NULL), (a.file_id IS NOT NULL), f.size, f.fingerprint
+       (fav.file_id IS NOT NULL), (a.file_id IS NOT NULL), f.size, f.fingerprint,
+       f.pack_dir
 FROM files f
 JOIN roots r ON r.id = f.root_id
 LEFT JOIN analysis a ON a.file_id = f.id
@@ -253,6 +263,7 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         name: r.get(4)?,
         folder: r.get(5)?,
         pack: r.get(6)?,
+        pack_dir: r.get(25)?,
         ext: r.get(7)?,
         instrument: r.get(8)?,
         instrument_src: src(r.get(9)?),
@@ -315,6 +326,7 @@ impl Library {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self { conn })
     }
 
@@ -441,12 +453,12 @@ impl Library {
             } else {
                 let (name, folder, ext) = split_rel(&f.rel_path);
                 let tags = tags::from_path(Path::new(&f.rel_path), root_name);
-                let pack = tags.pack.clone().unwrap_or_else(|| root_name.to_string());
+                let (pack, pack_dir) = pack_for(&tx, root, root_name, &folder)?;
                 tx.execute(
-                    "INSERT INTO files (root_id, rel_path, name, folder, pack, ext, size, mtime, fingerprint)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    "INSERT INTO files (root_id, rel_path, name, folder, pack, pack_dir, ext, size, mtime, fingerprint)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                      ON CONFLICT(root_id, rel_path) DO UPDATE SET missing = 0",
-                    params![root, f.rel_path, name, folder, pack, ext, f.size, f.mtime, f.fingerprint],
+                    params![root, f.rel_path, name, folder, pack, pack_dir, ext, f.size, f.mtime, f.fingerprint],
                 )?;
                 let id = tx.query_row(
                     "SELECT id FROM files WHERE root_id = ?1 AND rel_path = ?2",
@@ -472,6 +484,31 @@ impl Library {
         }
         tx.commit()?;
         Ok(batch)
+    }
+
+    /// Puts every file of a library folder in the pack [`crate::packs::Tree`]
+    /// found for its folder: `folder -> pack folder`. Returns how many files
+    /// changed pack.
+    pub fn set_packs(
+        &mut self,
+        root: i64,
+        root_name: &str,
+        packs: &std::collections::HashMap<String, String>,
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut changed = 0;
+        {
+            let mut st = tx.prepare(
+                "UPDATE files SET pack = ?3, pack_dir = ?4
+                 WHERE root_id = ?1 AND folder = ?2 AND (pack_dir <> ?4 OR pack <> ?3)",
+            )?;
+            for (folder, dir) in packs {
+                let name = crate::packs::pack_name(dir, root_name);
+                changed += st.execute(params![root, folder, name, dir])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// Ends a scan of a folder. `seen` holds every sample the scan found that
@@ -569,6 +606,11 @@ impl Library {
             let p = arg(r.into(), &mut args);
             wh.push(format!("f.root_id = {p}"));
         }
+        if let Some(ids) = &q.ids {
+            // Plain numbers, so no need for parameters.
+            let list: Vec<String> = ids.iter().map(i64::to_string).collect();
+            wh.push(format!("f.id IN ({})", list.join(",")));
+        }
         if let Some(i) = &q.instrument {
             // "hat" also finds open and closed hats.
             let p = arg(i.clone().into(), &mut args);
@@ -585,7 +627,7 @@ impl Library {
         }
         if let Some(pk) = &q.pack {
             let p = arg(pk.clone().into(), &mut args);
-            wh.push(format!("f.pack = {p}"));
+            wh.push(format!("f.pack_dir = {p}"));
         }
         if let Some(b) = q.bpm_min {
             let p = arg(f64::from(b).into(), &mut args);
@@ -675,20 +717,25 @@ impl Library {
     /// Every pack with samples that can be seen, by name.
     pub fn packs(&self) -> Result<Vec<Pack>> {
         let mut st = self.conn.prepare(
-            "SELECT f.root_id, f.pack, r.path, max(f.folder <> ''), count(*),
+            "SELECT f.root_id, max(f.pack), r.path, f.pack_dir, count(*),
                     sum(f.kind = 'loop'), sum(f.kind = 'oneshot')
              FROM files f JOIN roots r ON r.id = f.root_id
              WHERE f.missing = 0 AND r.online = 1
-             GROUP BY f.root_id, f.pack
-             ORDER BY f.pack COLLATE NOCASE, f.root_id",
+             GROUP BY f.root_id, f.pack_dir
+             ORDER BY max(f.pack) COLLATE NOCASE, f.root_id, f.pack_dir",
         )?;
         let rows = st.query_map([], |r| {
             let name: String = r.get(1)?;
             let root = PathBuf::from(r.get::<_, String>(2)?);
-            let in_folder: bool = r.get(3)?;
+            let rel: String = r.get(3)?;
             Ok(Pack {
                 root_id: r.get(0)?,
-                dir: if in_folder { root.join(&name) } else { root },
+                dir: if rel.is_empty() {
+                    root
+                } else {
+                    root.join(&rel)
+                },
+                rel,
                 name,
                 files: r.get(4)?,
                 loops: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
@@ -717,7 +764,7 @@ impl Library {
             "SELECT f.id, r.path, f.rel_path FROM files f JOIN roots r ON r.id = f.root_id
              LEFT JOIN analysis a ON a.file_id = f.id
              WHERE f.missing = 0 AND r.online = 1 AND (a.file_id IS NULL OR a.version < ?1)
-             ORDER BY f.id LIMIT ?2",
+             ORDER BY a.file_id IS NOT NULL, f.id LIMIT ?2",
             params![ANALYSIS_VERSION, limit as i64],
         )
     }
@@ -752,7 +799,30 @@ impl Library {
                 blob
             ],
         )?;
-        let kind = if a.is_loop { Kind::Loop } else { Kind::OneShot };
+        // A tempo in the name says what length a loop of this sample would
+        // have: a sound that is exactly that many bars long is most likely a
+        // loop, and one that isn't, most likely not.
+        let name_bpm: Option<f64> = self
+            .conn
+            .query_row(
+                "SELECT bpm FROM files WHERE id = ?1 AND bpm_src IN ('name', 'user')",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut score = a.loop_score;
+        if let Some(b) = name_bpm
+            && a.duration_secs >= 1.2
+        {
+            score += if crate::analysis::fits_bars(a.duration_secs, b as f32) {
+                1.5
+            } else {
+                -1.0
+            };
+        }
+        let is_loop = score > crate::analysis::LOOP_THRESHOLD;
+        let kind = if is_loop { Kind::Loop } else { Kind::OneShot };
         set_kind(&self.conn, id, Some(kind), Source::Dsp)?;
         if a.is_loop
             && let Some(b) = a.bpm
@@ -1113,15 +1183,107 @@ fn move_file(
 ) -> Result<()> {
     let (name, folder, ext) = split_rel(rel_path);
     let tags = tags::from_path(Path::new(rel_path), root_name);
-    let pack = tags.pack.clone().unwrap_or_else(|| root_name.to_string());
+    let (pack, pack_dir) = pack_for(conn, root, root_name, &folder)?;
     conn.execute(
         "UPDATE files SET root_id = ?2, rel_path = ?3, name = ?4, folder = ?5, pack = ?6,
-             ext = ?7, mtime = ?8, missing = 0 WHERE id = ?1",
-        params![id, root, rel_path, name, folder, pack, ext, mtime],
+             pack_dir = ?7, ext = ?8, mtime = ?9, missing = 0 WHERE id = ?1",
+        params![id, root, rel_path, name, folder, pack, pack_dir, ext, mtime],
     )?;
     clear_source(conn, id, Source::Name)?;
     apply_name_tags(conn, id, &tags)?;
     index_search(conn, id)?;
+    Ok(())
+}
+
+/// The pack a file in `folder` goes in until the scan ends and works the
+/// packs out: what other files in that folder are in, or else the first
+/// folder.
+fn pack_for(
+    conn: &Connection,
+    root: i64,
+    root_name: &str,
+    folder: &str,
+) -> Result<(String, String)> {
+    let known: Option<(String, String)> = conn
+        .query_row(
+            "SELECT pack, pack_dir FROM files WHERE root_id = ?1 AND folder = ?2 LIMIT 1",
+            params![root, folder],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some(k) = known {
+        return Ok(k);
+    }
+    let first = folder.split('/').next().unwrap_or("").to_string();
+    Ok((crate::packs::pack_name(&first, root_name), first))
+}
+
+/// Brings an older library up to date with the schema.
+fn migrate(conn: &Connection) -> Result<()> {
+    let has_pack_dir: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('files') WHERE name = 'pack_dir'")?
+        .exists([])?;
+    if !has_pack_dir {
+        conn.execute_batch(
+            "ALTER TABLE files ADD COLUMN pack_dir TEXT NOT NULL DEFAULT '';
+             UPDATE files SET pack_dir = CASE WHEN folder = '' THEN '' ELSE pack END;",
+        )?;
+    }
+    // Older versions called every sample with a tempo in its name a loop,
+    // which overruled what the audio said. Hand those back to the audio.
+    let name_tags: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'name_tags_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if name_tags.as_deref() != Some("2") {
+        let tx = conn.unchecked_transaction()?;
+        let rows: Vec<(i64, String)> = {
+            let mut st = tx.prepare(
+                "SELECT id, rel_path FROM files WHERE kind_src = 'name' AND kind = 'loop'",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (id, rel) in rows {
+            let t = tags::from_path(Path::new(&rel), "");
+            if t.kind == Some(Kind::Loop) {
+                continue;
+            }
+            let (kind, src) = match t.kind {
+                Some(k) => (Some(k.as_str().to_string()), Some("name")),
+                None => {
+                    let data: Option<String> = tx
+                        .query_row("SELECT data FROM analysis WHERE file_id = ?1", [id], |r| {
+                            r.get(0)
+                        })
+                        .optional()?;
+                    let dsp = data
+                        .and_then(|d| serde_json::from_str::<Option<Analysis>>(&d).ok())
+                        .flatten()
+                        .map(|a| if a.is_loop { "loop" } else { "oneshot" });
+                    (dsp.map(str::to_string), dsp.map(|_| "dsp"))
+                }
+            };
+            tx.execute(
+                "UPDATE files SET kind = ?2, kind_src = ?3 WHERE id = ?1",
+                params![id, kind, src],
+            )?;
+            index_search(&tx, id)?;
+        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('name_tags_version', '2')
+             ON CONFLICT(key) DO UPDATE SET value = '2'",
+            [],
+        )?;
+        tx.commit()?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS files_folder ON files (root_id, folder);
+         CREATE INDEX IF NOT EXISTS files_pack ON files (root_id, pack_dir);",
+    )?;
     Ok(())
 }
 
@@ -1364,6 +1526,7 @@ mod tests {
         Analysis {
             duration_secs: 1.0,
             is_loop,
+            loop_score: if is_loop { 3.0 } else { -3.0 },
             bpm,
             key: Some(Key {
                 tonic: 9,
@@ -1447,6 +1610,53 @@ mod tests {
             })
             .unwrap();
         assert_eq!(in_trap.len(), 2);
+    }
+
+    #[test]
+    fn the_tempo_in_the_name_weighs_the_length() {
+        let (lib, _) = lib_with(&[
+            ("Night Drive/Melodies/Dark Pluck 140 Cm.wav", "a"),
+            ("Night Drive/Grooves/Groove 140.wav", "b"),
+        ]);
+        let rows = lib.query(&Query::default()).unwrap();
+        // The tempo alone no longer makes either one a loop.
+        assert!(rows.iter().all(|r| r.kind.is_none()), "{rows:?}");
+        let id = |n: &str| rows.iter().find(|r| r.name == n).unwrap().id;
+        let unsure = |duration: f32| Analysis {
+            duration_secs: duration,
+            loop_score: 0.5,
+            is_loop: false,
+            ..analysis(false, None)
+        };
+        // 2.6 s is no whole number of bars at 140: a one shot.
+        lib.save_analysis(id("Dark Pluck 140 Cm"), &unsure(2.6), &[])
+            .unwrap();
+        // Two bars at 140 exactly: a loop.
+        lib.save_analysis(id("Groove 140"), &unsure(60.0 / 140.0 * 8.0), &[])
+            .unwrap();
+        let kind = |n: &str| lib.row(id(n)).unwrap().unwrap().kind;
+        assert_eq!(kind("Dark Pluck 140 Cm"), Some(Kind::OneShot));
+        assert_eq!(kind("Groove 140"), Some(Kind::Loop));
+    }
+
+    #[test]
+    fn old_tempo_loops_go_back_to_the_audio() {
+        let (lib, _) = lib_with(&[
+            ("Pack/Dark Pluck 140 Cm.wav", "a"),
+            ("Pack/Loops/Beat 90.wav", "b"),
+        ]);
+        // What an older version saved.
+        lib.conn
+            .execute_batch(
+                "UPDATE files SET kind = 'loop', kind_src = 'name';
+                 DELETE FROM settings WHERE key = 'name_tags_version';",
+            )
+            .unwrap();
+        migrate(&lib.conn).unwrap();
+        let rows = lib.query(&Query::default()).unwrap();
+        let kind = |n: &str| rows.iter().find(|r| r.name == n).unwrap().kind;
+        assert_eq!(kind("Dark Pluck 140 Cm"), None);
+        assert_eq!(kind("Beat 90"), Some(Kind::Loop));
     }
 
     #[test]

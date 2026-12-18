@@ -34,12 +34,22 @@ A link is not a read. Open the files above when the task needs them.
 - The bundled font has no symbol glyphs (stars, play, gear). Window icons are
   16x16 SVGs in `assets/ui/`, built into the app by `desktop/src/assets.rs`
   and drawn with `svg().path("ui/<name>.svg")`; add new ones to its list.
-- A pack is the first folder under a library folder. `core/src/covers.rs`
+- Packs are found by `core/src/packs.rs` after a scan has seen every folder
+  (`Library::set_packs`); until then a new file goes in its folder's known
+  pack, or the first folder. A pack is told apart by its folder
+  (`files.pack_dir`), not its name. `core/src/covers.rs`
   picks its cover; `desktop/src/covers.rs` keeps square thumbnails in the
   data folder's `covers/`. Never write into the pack folder.
 - On macOS GPUI draws no text unless `gpui_platform` has the `font-kit`
   feature. `soundcrate-desktop --check-text` exits with 1 when the app can't
   draw text; CI runs it on every system and on the packaged apps.
+- A tempo in a file name never makes it a loop by itself: the audio decides,
+  and the name's tempo only weighs whether the length is whole bars
+  (`Library::save_analysis`). Changing the analysis means raising
+  `ANALYSIS_VERSION`, which measures everything again, unanalyzed files first.
+- Nothing that reads the whole library runs on the window's thread: the
+  sidebar, counts and list are read in the background, and lists that can
+  hold thousands of items use `uniform_list`.
 - Check official docs for the installed versions (`Cargo.lock`): GPUI 0.3.0,
   ort 2.0.0-rc.15, rodio 0.23, symphonia 0.5, rubato 0.16, rusqlite 0.44,
   notify 8, ureq 3, drag 2.2.0.

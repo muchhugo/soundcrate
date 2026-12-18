@@ -347,6 +347,21 @@ const ONE_SHOT_WORDS: &[&str] = &[
     "shots",
     "hit",
     "hits",
+    "fill",
+    "fills",
+    "roll",
+    "rolls",
+    "stab",
+    "stabs",
+    "riser",
+    "risers",
+    "impact",
+    "impacts",
+    "downlifter",
+    "uplifter",
+    "sweep",
+    "sweeps",
+    "crash",
 ];
 
 /// Reads `path`, which should be relative to the folder the user added
@@ -388,10 +403,15 @@ pub fn from_path(rel_path: &Path, root_name: &str) -> NameTags {
         .or_else(|| find(GENRES, &words(root_name)));
     tags.bpm = bpm(&file_words, tags.kind != Some(Kind::OneShot));
     tags.key = key(&stem);
-    if tags.kind.is_none() && tags.bpm.is_some() {
-        tags.kind = Some(Kind::Loop);
-    }
+    // A tempo in the name doesn't make a loop: packs put the tempo on
+    // melodic one shots, fills and stabs too. The audio decides those.
     tags
+}
+
+/// True when a folder or file name carries a tempo or a key, as loop folders
+/// often do ("Dark Vibes 140 Cm").
+pub fn has_tempo_or_key(name: &str) -> bool {
+    bpm(&words(name), true).is_some() || key(name).is_some()
 }
 
 /// Splits a name into lowercase words at separators, camelCase and
@@ -693,6 +713,25 @@ mod tests {
             tags("Pack/One Shots/Kick 120.wav").kind,
             Some(Kind::OneShot)
         );
+    }
+
+    #[test]
+    fn a_tempo_alone_doesnt_make_a_loop() {
+        // Melodic one shots often carry the pack's tempo and key.
+        let t = tags("Night Drive/Melodies/Dark Pluck 140 Cm.wav");
+        assert_eq!(t.bpm, Some(140.0));
+        assert_eq!(t.kind, None);
+        // Fills and stabs are one shots even with a tempo.
+        assert_eq!(
+            tags("Pack/Drums/Drum Fill 03 140.wav").kind,
+            Some(Kind::OneShot)
+        );
+        assert_eq!(tags("Pack/Snare Roll 128bpm.wav").kind, Some(Kind::OneShot));
+        assert_eq!(tags("Pack/Brass Stab C.wav").kind, Some(Kind::OneShot));
+        // A loop folder still says loop.
+        assert_eq!(tags("Pack/Loops/Dark 140.wav").kind, Some(Kind::Loop));
+        assert!(has_tempo_or_key("Dark Vibes 140 Cm"));
+        assert!(!has_tempo_or_key("Metro Boomin Kit"));
     }
 
     #[test]

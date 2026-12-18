@@ -94,6 +94,11 @@ pub enum Event {
     Classified {
         labelled: usize,
     },
+    /// A sample the window asked about was heard now, out of turn.
+    Heard {
+        id: i64,
+        result: Result<Vec<f32>, String>,
+    },
     Error(String),
 }
 
@@ -106,6 +111,7 @@ enum LibCmd {
 enum AiCmd {
     Text(String),
     File(PathBuf),
+    Sample(i64, PathBuf),
     ReloadModel,
     Classify,
 }
@@ -181,6 +187,13 @@ impl Engine {
 
     pub fn embed_file(&self, path: PathBuf) {
         let _ = self.ai_tx.send(AiCmd::File(path));
+        let _ = self.wake_ai.send(());
+    }
+
+    /// Hears one sample of the library now, ahead of the queue, and keeps
+    /// its vector.
+    pub fn embed_sample(&self, id: i64, path: PathBuf) {
+        let _ = self.ai_tx.send(AiCmd::Sample(id, path));
         let _ = self.wake_ai.send(());
     }
 
@@ -501,6 +514,20 @@ fn ai_thread(
                         None => Err("model".into()),
                     };
                     let _ = ev.send(Event::FileVector { path, result });
+                }
+                AiCmd::Sample(id, path) => {
+                    let result = match models.audio.as_mut() {
+                        Some(m) => clap::clip_for_file(&path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|c| m.embed_clips(&[c]).map_err(|e| e.to_string()))
+                            .and_then(|mut v| v.pop().ok_or_else(|| "empty".to_string())),
+                        None => Err("model".into()),
+                    };
+                    if let Ok(v) = &result {
+                        let _ = lib.save_embedding(id, MODEL_ID, v);
+                        let _ = ev.send(Event::Embedded(vec![(id, v.clone())]));
+                    }
+                    let _ = ev.send(Event::Heard { id, result });
                 }
                 AiCmd::Classify => classify_requested = true,
             }

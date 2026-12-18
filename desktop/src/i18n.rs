@@ -411,10 +411,16 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
         "Los sonidos parecidos necesitan el modelo de IA. Ve a Ajustes.",
     ),
     (
-        "not_heard_yet",
-        "A IA ainda não ouviu esse som. Ele entra na fila.",
-        "The AI hasn't heard this sound yet. It's in the queue.",
-        "La IA aún no escuchó este sonido. Está en la cola.",
+        "hearing",
+        "Ouvindo pra achar parecidos com",
+        "Listening to find sounds like",
+        "Escuchando para encontrar parecidos a",
+    ),
+    (
+        "cant_hear",
+        "Não deu pra ouvir esse arquivo.",
+        "This file couldn't be heard.",
+        "No se pudo escuchar este archivo.",
     ),
     (
         "in_collections",
