@@ -1,8 +1,16 @@
 //! Similar sounds and automatic labels, both from CLAP vectors.
 //!
-//! Every sample's vector is kept in memory as one flat array. Finding the
-//! sounds closest to one is a dot product with each, which takes a few
-//! milliseconds even for tens of thousands of samples.
+//! CLAP puts every sound in the same narrow cone: two unrelated samples (a
+//! kick and a hi-hat) still have a similarity of 0.99. So the index takes
+//! the library's average vector away from each one first ("centering"),
+//! and compares what is left. Centered similarities spread from about -0.3
+//! for very different sounds to 1 for the same one, which is what the list
+//! shows as a percentage.
+//!
+//! Each centered vector is kept as one signed byte per number with its own
+//! scale, a quarter of the memory of plain floats: about 130 MB for 250,000
+//! samples instead of 512 MB. Finding the closest sounds is a dot product
+//! with each, a few milliseconds per ten thousand samples.
 //!
 //! Labels for badly named files come from their neighbours: the classifier
 //! looks at the closest samples whose instrument (or genre) is known from a
@@ -11,24 +19,97 @@
 
 use std::collections::HashMap;
 
-/// Vectors for many samples, all of the same length and unit length.
+/// Sums vectors to find their average, for building an index in two passes
+/// without holding every vector at once.
+#[derive(Debug, Clone)]
+pub struct MeanBuilder {
+    sum: Vec<f64>,
+    count: usize,
+}
+
+impl MeanBuilder {
+    pub fn new(dim: usize) -> Self {
+        Self {
+            sum: vec![0.0; dim],
+            count: 0,
+        }
+    }
+
+    /// Adds one vector; empty (all zero) vectors are left out.
+    pub fn add(&mut self, v: &[f32]) {
+        if v.len() != self.sum.len() || is_empty(v) {
+            return;
+        }
+        for (s, x) in self.sum.iter_mut().zip(v) {
+            *s += f64::from(*x);
+        }
+        self.count += 1;
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn mean(&self) -> Vec<f32> {
+        let n = self.count.max(1) as f64;
+        self.sum.iter().map(|s| (s / n) as f32).collect()
+    }
+}
+
+/// Vectors for many samples, all of the same length, stored centered on the
+/// library's average.
 #[derive(Debug, Clone, Default)]
 pub struct VectorIndex {
     pub dim: usize,
     pub ids: Vec<i64>,
-    pub data: Vec<f32>,
+    /// The centered unit vectors, one byte per number.
+    codes: Vec<i8>,
+    /// What one step of a code is worth, per vector.
+    scale: Vec<f32>,
+    /// Length of each vector after centering; 0 for an empty vector.
+    norm: Vec<f32>,
+    mean: Vec<f32>,
+    /// Running sum and count of every vector in, for centering again as the
+    /// library grows.
+    sum: Vec<f64>,
+    count: usize,
+    /// How many vectors the current average came from.
+    centered_at: usize,
     pos: HashMap<i64, usize>,
 }
 
+/// An index is centered again each time it doubles past this.
+const RECENTER_FROM: usize = 8;
+
+fn is_empty(v: &[f32]) -> bool {
+    v.iter().all(|x| *x == 0.0)
+}
+
 impl VectorIndex {
+    /// An index from flat `data`, `dim` numbers per id, centered on their
+    /// average.
     pub fn new(dim: usize, ids: Vec<i64>, data: Vec<f32>) -> Self {
         assert_eq!(ids.len() * dim, data.len(), "one vector per id");
-        let pos = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        let mut mean = MeanBuilder::new(dim);
+        for v in data.chunks(dim.max(1)) {
+            mean.add(v);
+        }
+        let mut index = Self::with_mean(dim, &mean);
+        for (id, v) in ids.into_iter().zip(data.chunks(dim.max(1))) {
+            index.insert(id, v);
+        }
+        index
+    }
+
+    /// An empty index centered on an average worked out beforehand, to be
+    /// filled with the same vectors.
+    pub fn with_mean(dim: usize, mean: &MeanBuilder) -> Self {
         Self {
             dim,
-            ids,
-            data,
-            pos,
+            mean: mean.mean(),
+            sum: vec![0.0; dim],
+            centered_at: mean.count(),
+            ..Default::default()
         }
     }
 
@@ -40,40 +121,156 @@ impl VectorIndex {
         self.ids.is_empty()
     }
 
-    pub fn get(&self, id: i64) -> Option<&[f32]> {
-        self.pos
-            .get(&id)
-            .map(|&i| &self.data[i * self.dim..(i + 1) * self.dim])
+    pub fn contains(&self, id: i64) -> bool {
+        self.pos.contains_key(&id)
+    }
+
+    /// The vector stored for `id`, as it was before centering (close to the
+    /// original, not exact). An empty vector comes back as zeros.
+    pub fn vector(&self, id: i64) -> Option<Vec<f32>> {
+        self.pos.get(&id).map(|&i| self.raw(i))
+    }
+
+    fn raw(&self, i: usize) -> Vec<f32> {
+        if self.norm[i] == 0.0 {
+            return vec![0.0; self.dim];
+        }
+        let k = self.scale[i] * self.norm[i];
+        self.codes[i * self.dim..(i + 1) * self.dim]
+            .iter()
+            .zip(&self.mean)
+            .map(|(c, m)| f32::from(*c) * k + m)
+            .collect()
+    }
+
+    /// Centers `v` on the average and makes it unit length; `None` when
+    /// nothing is left.
+    fn center(&self, v: &[f32]) -> Option<(Vec<f32>, f32)> {
+        if is_empty(v) {
+            return None;
+        }
+        let mut c: Vec<f32> = if self.mean.len() == v.len() {
+            v.iter().zip(&self.mean).map(|(x, m)| x - m).collect()
+        } else {
+            v.to_vec()
+        };
+        let n = dot(&c, &c).sqrt();
+        if n < 1e-6 {
+            return None;
+        }
+        c.iter_mut().for_each(|x| *x /= n);
+        Some((c, n))
+    }
+
+    fn encode(&self, v: &[f32]) -> (Vec<i8>, f32, f32) {
+        match self.center(v) {
+            Some((u, n)) => {
+                let m = u.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+                let scale = m / 127.0;
+                let codes = u
+                    .iter()
+                    .map(|x| (x / scale).round().clamp(-127.0, 127.0) as i8)
+                    .collect();
+                (codes, scale, n)
+            }
+            None => (vec![0; self.dim], 0.0, 0.0),
+        }
     }
 
     pub fn insert(&mut self, id: i64, v: &[f32]) {
         assert_eq!(v.len(), self.dim);
+        if self.sum.len() != self.dim {
+            self.sum = vec![0.0; self.dim];
+        }
+        if self.mean.len() != self.dim {
+            self.mean = vec![0.0; self.dim];
+        }
+        let (codes, scale, norm) = self.encode(v);
         if let Some(&i) = self.pos.get(&id) {
-            self.data[i * self.dim..(i + 1) * self.dim].copy_from_slice(v);
+            // The old vector leaves the running sum.
+            if self.norm[i] > 0.0 {
+                let old = self.raw(i);
+                for (s, x) in self.sum.iter_mut().zip(&old) {
+                    *s -= f64::from(*x);
+                }
+                self.count -= 1;
+            }
+            self.codes[i * self.dim..(i + 1) * self.dim].copy_from_slice(&codes);
+            self.scale[i] = scale;
+            self.norm[i] = norm;
         } else {
             self.pos.insert(id, self.ids.len());
             self.ids.push(id);
-            self.data.extend_from_slice(v);
+            self.codes.extend_from_slice(&codes);
+            self.scale.push(scale);
+            self.norm.push(norm);
+        }
+        if !is_empty(v) {
+            for (s, x) in self.sum.iter_mut().zip(v) {
+                *s += f64::from(*x);
+            }
+            self.count += 1;
+        }
+        if self.count >= RECENTER_FROM && self.count >= self.centered_at * 2 {
+            self.recenter();
         }
     }
 
-    /// Similarity of `query` to every stored vector, in index order.
-    pub fn scores(&self, query: &[f32]) -> Vec<f32> {
-        self.data
-            .chunks(self.dim.max(1))
-            .map(|v| dot(v, query))
-            .collect()
+    /// Takes the current average of every vector in as the new centre, and
+    /// stores each vector again around it.
+    pub fn recenter(&mut self) {
+        let n = self.count.max(1) as f64;
+        let mean: Vec<f32> = self.sum.iter().map(|s| (s / n) as f32).collect();
+        let raws: Vec<Vec<f32>> = (0..self.len()).map(|i| self.raw(i)).collect();
+        self.mean = mean;
+        self.centered_at = self.count;
+        for (i, v) in raws.iter().enumerate() {
+            let (codes, scale, norm) = self.encode(v);
+            self.codes[i * self.dim..(i + 1) * self.dim].copy_from_slice(&codes);
+            self.scale[i] = scale;
+            self.norm[i] = norm;
+        }
     }
 
-    /// The `k` closest samples to `query`, most similar first, leaving out
-    /// `exclude` (usually the sample itself).
-    pub fn nearest(&self, query: &[f32], k: usize, exclude: Option<i64>) -> Vec<(i64, f32)> {
-        let mut all: Vec<(i64, f32)> = self
-            .ids
+    /// Centered similarity of the stored vector at `i` to a centered unit
+    /// query.
+    fn centered_score(&self, i: usize, q: &[f32]) -> f32 {
+        let codes = &self.codes[i * self.dim..(i + 1) * self.dim];
+        codes
             .iter()
-            .zip(self.scores(query))
-            .filter(|(id, _)| Some(**id) != exclude)
-            .map(|(id, s)| (*id, s))
+            .zip(q)
+            .map(|(c, x)| f32::from(*c) * x)
+            .sum::<f32>()
+            * self.scale[i]
+    }
+
+    /// The `k` samples that sound closest to `query` (an audio vector),
+    /// most similar first, leaving out `exclude` (usually the sample
+    /// itself). Similarities are centered, from about -1 to 1.
+    pub fn nearest(&self, query: &[f32], k: usize, exclude: Option<i64>) -> Vec<(i64, f32)> {
+        let Some((q, _)) = self.center(query) else {
+            return Vec::new();
+        };
+        self.top(k, exclude, |i| self.centered_score(i, &q))
+    }
+
+    /// The `k` samples closest to `query` by plain similarity, for a text
+    /// vector, which lives in another part of the space than the sounds.
+    pub fn nearest_raw(&self, query: &[f32], k: usize, exclude: Option<i64>) -> Vec<(i64, f32)> {
+        let base = dot(&self.mean, query);
+        self.top(k, exclude, |i| self.raw_score(i, query, base))
+    }
+
+    /// Plain similarity of the vector at `i` to `query`, given `base`, the
+    /// average's similarity to it.
+    fn raw_score(&self, i: usize, query: &[f32], base: f32) -> f32 {
+        self.norm[i] * self.centered_score(i, query) + base
+    }
+
+    fn top(&self, k: usize, exclude: Option<i64>, score: impl Fn(usize) -> f32) -> Vec<(i64, f32)> {
+        let mut all: Vec<(i64, f32)> = (0..self.len())
+            .filter(|&i| self.norm[i] > 0.0 && Some(self.ids[i]) != exclude)
+            .map(|i| (self.ids[i], score(i)))
             .collect();
         let k = k.min(all.len());
         if k == 0 {
@@ -85,15 +282,35 @@ impl VectorIndex {
         all
     }
 
-    /// Pairs of different samples that sound almost the same (similarity at
-    /// or above `threshold`), for finding duplicates that were re-exported or
-    /// renamed. Each pair appears once.
+    /// The centered unit vector at `id`, unpacked, or `None` when the
+    /// sample has no vector or an empty one.
+    fn unit(&self, id: i64) -> Option<Vec<f32>> {
+        let &i = self.pos.get(&id)?;
+        if self.norm[i] == 0.0 {
+            return None;
+        }
+        Some(
+            self.codes[i * self.dim..(i + 1) * self.dim]
+                .iter()
+                .map(|c| f32::from(*c) * self.scale[i])
+                .collect(),
+        )
+    }
+
+    /// Pairs of different samples that sound almost the same (centered
+    /// similarity at or above `threshold`), for finding duplicates that were
+    /// re-exported or renamed. Each pair appears once.
     pub fn near_duplicates(&self, threshold: f32, max_pairs: usize) -> Vec<(i64, i64, f32)> {
         let mut out = Vec::new();
         for i in 0..self.len() {
-            let a = &self.data[i * self.dim..(i + 1) * self.dim];
+            let Some(a) = self.unit(self.ids[i]) else {
+                continue;
+            };
             for j in i + 1..self.len() {
-                let s = dot(a, &self.data[j * self.dim..(j + 1) * self.dim]);
+                if self.norm[j] == 0.0 {
+                    continue;
+                }
+                let s = self.centered_score(j, &a);
                 if s >= threshold {
                     out.push((self.ids[i], self.ids[j], s));
                     if out.len() >= max_pairs {
@@ -157,7 +374,7 @@ pub fn classify(
     // list so they don't all come from one folder.
     let mut by_label: HashMap<&str, Vec<i64>> = HashMap::new();
     for (id, label) in known {
-        if index.get(*id).is_some() {
+        if index.unit(*id).is_some() {
             by_label.entry(label.as_str()).or_default().push(*id);
         }
     }
@@ -178,7 +395,10 @@ pub fn classify(
     if ex_ids.is_empty() {
         return Vec::new();
     }
-    let examples: Vec<&[f32]> = ex_ids.iter().map(|id| index.get(*id).unwrap()).collect();
+    let examples: Vec<Vec<f32>> = ex_ids
+        .iter()
+        .map(|id| index.unit(*id).expect("checked above"))
+        .collect();
     // Bigger labels get more neighbours by chance; weigh each vote by how rare
     // its label is among the examples.
     let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -191,15 +411,12 @@ pub fn classify(
     let mut out = Vec::new();
     let mut sims: Vec<(f32, usize)> = Vec::with_capacity(examples.len());
     for &id in targets {
-        let Some(v) = index.get(id) else { continue };
-        // Files that couldn't be read have an empty vector.
-        if dot(v, v) < 0.5 {
-            continue;
-        }
+        // Files that couldn't be read have an empty vector, and none here.
+        let Some(v) = index.unit(id) else { continue };
         sims.clear();
         for (i, e) in examples.iter().enumerate() {
             if ex_ids[i] != id {
-                sims.push((dot(v, e), i));
+                sims.push((dot(&v, e), i));
             }
         }
         let k = opts.k.min(sims.len());
@@ -212,9 +429,8 @@ pub fn classify(
         for &(s, i) in &sims[..k] {
             let label = ex_labels[i];
             let prior = counts[label] as f32 / total;
-            // Closer neighbours count more; similarities sit in a narrow band,
-            // so sharpen them.
-            let w = ((s - 1.0) * 20.0).exp() / (prior * classes);
+            // Closer neighbours count more.
+            let w = ((s - 1.0) * 6.0).exp() / (prior * classes);
             *votes.entry(label).or_default() += w;
             sum += w;
         }
@@ -242,9 +458,19 @@ pub fn zero_shot(
     targets: &[i64],
 ) -> Vec<Guess> {
     let mut out = Vec::new();
+    let bases: Vec<f32> = labels.iter().map(|(_, t)| dot(&index.mean, t)).collect();
     for &id in targets {
-        let Some(v) = index.get(id) else { continue };
-        let scores: Vec<f32> = labels.iter().map(|(_, t)| dot(v, t) * 100.0).collect();
+        let Some(&i) = index.pos.get(&id) else {
+            continue;
+        };
+        if index.norm[i] == 0.0 {
+            continue;
+        }
+        let scores: Vec<f32> = labels
+            .iter()
+            .zip(&bases)
+            .map(|((_, t), b)| index.raw_score(i, t, *b) * 100.0)
+            .collect();
         let max = scores.iter().copied().fold(f32::MIN, f32::max);
         let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
         let sum: f32 = exps.iter().sum();
@@ -290,12 +516,54 @@ mod tests {
     #[test]
     fn nearest_and_duplicates() {
         let ix = index();
-        let n = ix.nearest(ix.get(1).unwrap(), 3, Some(1));
+        let n = ix.nearest(&ix.vector(1).unwrap(), 3, Some(1));
         assert_eq!(n.len(), 3);
         assert!(n.iter().all(|(id, _)| *id <= 4));
         assert!(n[0].1 >= n[1].1 && n[1].1 >= n[2].1);
-        let dups = ix.near_duplicates(0.995, 10);
+        let dups = ix.near_duplicates(0.9, 10);
+        assert!(!dups.is_empty());
         assert!(dups.iter().all(|(a, b, _)| (*a <= 4) == (*b <= 4)));
+    }
+
+    /// Vectors crowded in one direction, as CLAP's are: plain similarity
+    /// says everything matches, centered similarity tells them apart.
+    #[test]
+    fn centering_spreads_crowded_vectors() {
+        let mut ix = VectorIndex::new(4, vec![], vec![]);
+        let crowd = |x: f32, y: f32| unit(&[10.0, x, y, 0.1]);
+        let vecs = [
+            (1, crowd(1.0, 0.0)),
+            (2, crowd(0.9, 0.1)),
+            (3, crowd(1.0, 0.1)),
+            (4, crowd(0.0, 1.0)),
+            (5, crowd(0.1, 0.9)),
+            (6, crowd(0.1, 1.0)),
+            (7, crowd(0.5, 0.5)),
+            (8, crowd(0.95, 0.0)),
+            (9, crowd(0.0, 0.95)),
+        ];
+        for (id, v) in &vecs {
+            ix.insert(*id, v);
+        }
+        // Plain similarity of opposite ends is still very high.
+        assert!(dot(&vecs[0].1, &vecs[3].1) > 0.98);
+        let n = ix.nearest(&vecs[0].1, 8, Some(1));
+        let score = |id| n.iter().find(|(i, _)| *i == id).unwrap().1;
+        assert!(score(3) > 0.8, "{n:?}");
+        assert!(score(4) < 0.0, "{n:?}");
+        // A vector read back is close to the one put in.
+        let back = ix.vector(4).unwrap();
+        assert!(dot(&back, &vecs[3].1) > 0.999);
+    }
+
+    #[test]
+    fn empty_vectors_are_kept_but_never_match() {
+        let mut ix = index();
+        ix.insert(99, &[0.0, 0.0, 0.0]);
+        assert!(ix.contains(99));
+        let n = ix.nearest(&ix.vector(1).unwrap(), 20, None);
+        assert!(n.iter().all(|(id, _)| *id != 99));
+        assert_eq!(ix.vector(99).unwrap(), vec![0.0; 3]);
     }
 
     #[test]

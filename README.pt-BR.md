@@ -29,18 +29,28 @@ arrastar direto pra DAW.
 - **Sugere rótulos**: som sem nome que ajude ganha instrumento e gênero pelos
   vizinhos que já têm rótulo, marcado como sugestão com a confiança. Tudo dá
   pra corrigir, e a sua correção vale mais.
-- **Navegar**: uma tela no jeito do Splice, com barra lateral, lista de sons
-  com uma onda curta em cada linha e painel de filtros (tipo, BPM, tom e tons
-  compatíveis, instrumento, gênero). Botões de voltar e avançar, favoritos,
-  coleções, recentes e duplicados.
+- **Navegar**: uma tela preto e branco no jeito do Splice, clara ou escura
+  (ou seguindo o sistema), com barra lateral, lista de sons com uma onda curta
+  em cada linha e botões de filtro em cima, cada um com o seu menu (tipo, BPM,
+  tom e tons compatíveis, instrumento, gênero). O menu ⋯ de cada linha põe o
+  som numa coleção, corrige tipo, instrumento e gênero e mostra o arquivo na
+  pasta. Botões de voltar e avançar, favoritos, coleções, recentes e
+  duplicados. No Mac, a barra de menus tem Sobre, Ajustes, as telas, tema,
+  idioma e o player.
 - **Packs**: cada primeira pasta da sua biblioteca vira um pack, mostrado numa
   grade com a capa. A capa é a imagem que veio com o pack (`cover.jpg`,
   `artwork.png`, uma imagem com o nome do pack ou uma numa pasta `Artwork`);
-  pack sem capa ganha as iniciais numa cor lisa.
-- **Ouvir e arrastar**: toca no clique, com a forma de onda. Selecione um
-  pedaço da onda pra ficar só com o trecho, ou ligue "No projeto" pra ouvir e
+  pack sem capa ganha as iniciais numa cor lisa. Clicar no nome ou na capa
+  do pack em qualquer linha abre a página dele, com os samples e filtros que
+  contam só aquele pack.
+- **Ouvir e arrastar**: toca no clique, com a forma de onda no player de
+  baixo. Clique na onda pra pular pra aquele ponto, ajuste o volume do lado,
+  ou arraste em cima da onda pra ficar só com o trecho, ou ligue "No projeto" pra ouvir e
   arrastar uma cópia no tom e BPM do seu projeto. Arraste qualquer linha, ou a
   cópia pronta, pro Ableton Live, FL Studio ou outra DAW.
+- **Leve no computador**: a análise roda num ritmo leve por padrão (dá pra
+  deixar rápida nos Ajustes), pausa na bateria e guarda uns 3 KB por sample no
+  disco. Os seus samples ficam onde estão.
 - **Privado**: tudo fica no seu computador. Sem conta. O app só usa a
   internet uma vez, pra baixar o modelo de IA, e confere cada arquivo.
 - **Idiomas**: português, inglês e espanhol.

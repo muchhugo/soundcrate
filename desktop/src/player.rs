@@ -9,16 +9,60 @@ use std::time::{Duration, Instant};
 
 use soundcrate_core::audio::PlanarAudio;
 
-#[derive(Default)]
 pub struct Player {
     /// Opened on the first play, so the app starts even with no sound device.
     device: Option<rodio::MixerDeviceSink>,
     player: Option<rodio::Player>,
     started: Option<Instant>,
     length: Option<Duration>,
+    /// 0 to 1.
+    volume: f32,
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self {
+            device: None,
+            player: None,
+            started: None,
+            length: None,
+            volume: 0.8,
+        }
+    }
 }
 
 impl Player {
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        if let Some(p) = &self.player {
+            p.set_volume(self.gain());
+        }
+    }
+
+    /// The slider's position as a gain: the ear hears loudness roughly on a
+    /// curve, so the slider's middle should sound like the middle.
+    fn gain(&self) -> f32 {
+        self.volume * self.volume
+    }
+
+    /// Jumps to `fraction` (0 to 1) of the sound playing. False when the
+    /// sound can't jump there.
+    pub fn seek(&mut self, fraction: f32) -> bool {
+        let (Some(p), Some(len)) = (&self.player, self.length) else {
+            return false;
+        };
+        let to = len.mul_f32(fraction.clamp(0.0, 0.999));
+        if p.try_seek(to).is_err() {
+            return false;
+        }
+        p.play();
+        true
+    }
+
     fn device(&mut self) -> Result<&rodio::MixerDeviceSink, String> {
         if self.device.is_none() {
             let mut device =
@@ -41,11 +85,16 @@ impl Player {
         self.stop();
         let file = File::open(path).map_err(|e| e.to_string())?;
         let source = rodio::Decoder::try_from(file).map_err(|e| e.to_string())?;
+        // Not measured yet: the file's own header knows.
+        let length = length
+            .map(Duration::from_secs_f32)
+            .or_else(|| rodio::Source::total_duration(&source));
         let player = rodio::Player::connect_new(self.device()?.mixer());
+        player.set_volume(self.gain());
         player.append(source);
         self.player = Some(player);
         self.started = Some(Instant::now());
-        self.length = length.map(Duration::from_secs_f32);
+        self.length = length;
         Ok(())
     }
 
@@ -63,6 +112,7 @@ impl Player {
         let rate = NonZero::new(audio.sample_rate).ok_or("no sample rate")?;
         let source = rodio::buffer::SamplesBuffer::new(ch, rate, data);
         let player = rodio::Player::connect_new(self.device()?.mixer());
+        player.set_volume(self.gain());
         player.append(source);
         self.player = Some(player);
         self.started = Some(Instant::now());
@@ -74,11 +124,13 @@ impl Player {
 
     /// How far through the sound playback is, 0 to 1, while it plays.
     pub fn progress(&self) -> Option<f32> {
-        let (start, len) = (self.started?, self.length?);
-        if self.player.as_ref().is_some_and(|p| p.empty()) {
+        self.started?;
+        let len = self.length?;
+        let player = self.player.as_ref()?;
+        if player.empty() {
             return None;
         }
-        let p = start.elapsed().as_secs_f32() / len.as_secs_f32().max(0.001);
+        let p = player.get_pos().as_secs_f32() / len.as_secs_f32().max(0.001);
         (p < 1.0).then_some(p)
     }
 

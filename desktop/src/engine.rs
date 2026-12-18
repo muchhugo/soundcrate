@@ -18,7 +18,7 @@ use soundcrate_core::audio;
 use soundcrate_core::clap::{self, ClapAudio, ClapText};
 use soundcrate_core::db::{Library, Source};
 use soundcrate_core::scan::{self, ScanProgress, ScanReport};
-use soundcrate_core::similar::{self, ClassifyOptions, VectorIndex};
+use soundcrate_core::similar::{self, ClassifyOptions};
 
 use crate::i18n;
 
@@ -116,21 +116,68 @@ enum AiCmd {
     Classify,
 }
 
+/// How hard the background work may push the computer.
+#[derive(Debug, Default)]
+pub struct Pace {
+    /// The user paused it.
+    paused: AtomicBool,
+    /// "Fast": analysis uses most of the processor instead of part of it.
+    fast: AtomicBool,
+    /// Wait while the computer runs on its battery.
+    battery_pause: AtomicBool,
+    on_battery: AtomicBool,
+}
+
+impl Pace {
+    /// The work should wait for now.
+    pub fn holding(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+            || (self.battery_pause.load(Ordering::Relaxed)
+                && self.on_battery.load(Ordering::Relaxed))
+    }
+
+    /// Files measured at the same time.
+    fn workers(&self) -> usize {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        if self.fast.load(Ordering::Relaxed) {
+            cores.saturating_sub(1).clamp(1, 6)
+        } else {
+            (cores / 2).clamp(1, 3)
+        }
+    }
+}
+
 pub struct Engine {
     lib_tx: Sender<LibCmd>,
     ai_tx: Sender<AiCmd>,
     events: Receiver<Event>,
-    paused: Arc<AtomicBool>,
+    pace: Arc<Pace>,
     wake_analysis: Sender<()>,
     wake_ai: Sender<()>,
 }
 
 impl Engine {
-    pub fn start(db: PathBuf) -> anyhow::Result<Self> {
+    pub fn start(db: PathBuf, fast: bool, battery_pause: bool) -> anyhow::Result<Self> {
         // Make sure the file and tables exist before the threads open it.
         Library::open(&db)?;
         let (ev_tx, events) = channel();
-        let paused = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(Pace {
+            fast: AtomicBool::new(fast),
+            battery_pause: AtomicBool::new(battery_pause),
+            ..Default::default()
+        });
+        {
+            let pace = paused.clone();
+            std::thread::Builder::new()
+                .name("power".into())
+                .spawn(move || {
+                    loop {
+                        pace.on_battery
+                            .store(crate::power::on_battery(), Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_secs(30));
+                    }
+                })?;
+        }
         let (wa_tx, wa_rx) = channel();
         let (wi_tx, wi_rx) = channel();
         let (lib_tx, lib_rx) = channel();
@@ -164,7 +211,7 @@ impl Engine {
             lib_tx,
             ai_tx,
             events,
-            paused,
+            pace: paused,
             wake_analysis: wa_tx,
             wake_ai: wi_tx,
         };
@@ -209,7 +256,7 @@ impl Engine {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
+        self.pace.paused.store(paused, Ordering::Relaxed);
         if !paused {
             let _ = self.wake_analysis.send(());
             let _ = self.wake_ai.send(());
@@ -217,7 +264,22 @@ impl Engine {
     }
 
     pub fn paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+        self.pace.paused.load(Ordering::Relaxed)
+    }
+
+    /// Waiting for the charger, with the battery pause on.
+    pub fn waiting_for_power(&self) -> bool {
+        !self.paused() && self.pace.holding()
+    }
+
+    pub fn set_fast(&self, fast: bool) {
+        self.pace.fast.store(fast, Ordering::Relaxed);
+    }
+
+    pub fn set_battery_pause(&self, on: bool) {
+        self.pace.battery_pause.store(on, Ordering::Relaxed);
+        let _ = self.wake_analysis.send(());
+        let _ = self.wake_ai.send(());
     }
 
     pub fn try_events(&self) -> impl Iterator<Item = Event> + '_ {
@@ -359,7 +421,7 @@ fn analysis_thread(
     db: PathBuf,
     wake: Receiver<()>,
     ev: Sender<Event>,
-    paused: Arc<AtomicBool>,
+    paused: Arc<Pace>,
     wake_ai: Sender<()>,
 ) {
     let lib = match Library::open(&db) {
@@ -369,13 +431,10 @@ fn analysis_thread(
             return;
         }
     };
-    let workers = std::thread::available_parallelism()
-        .map_or(2, |n| n.get())
-        .saturating_sub(1)
-        .clamp(1, 6);
     let mut last_report = Instant::now();
     loop {
-        if paused.load(Ordering::Relaxed) {
+        let workers = paused.workers();
+        if paused.holding() {
             if !wait(&wake, Duration::from_millis(500)) {
                 return;
             }
@@ -454,9 +513,18 @@ struct Models {
     /// The folder is the default one, so the app may download the model there.
     may_download: bool,
     audio: Option<ClapAudio>,
+    /// The text model (500 MB) loads for a typed search and is let go after
+    /// a while without one.
     text: Option<ClapText>,
+    text_used: Instant,
     text_failed: bool,
 }
+
+/// How long the text model stays loaded after its last use.
+const TEXT_MODEL_KEEP: Duration = Duration::from_secs(120);
+/// Clips heard together. One or two keep the model's working memory small
+/// for the same speed per clip as bigger batches.
+const EMBED_BATCH: usize = 2;
 
 impl Models {
     fn audio_path(&self) -> PathBuf {
@@ -469,7 +537,7 @@ fn ai_thread(
     rx: Receiver<AiCmd>,
     wake: Receiver<()>,
     ev: Sender<Event>,
-    paused: Arc<AtomicBool>,
+    paused: Arc<Pace>,
 ) {
     let lib = match Library::open(&db) {
         Ok(lib) => lib,
@@ -483,6 +551,7 @@ fn ai_thread(
         may_download: uses_default_models_dir(&lib),
         audio: None,
         text: None,
+        text_used: Instant::now(),
         text_failed: false,
     };
     load_audio_model(&mut models, &ev);
@@ -500,6 +569,7 @@ fn ai_thread(
                         may_download: uses_default_models_dir(&lib),
                         audio: None,
                         text: None,
+                        text_used: Instant::now(),
                         text_failed: false,
                     };
                     load_audio_model(&mut models, &ev);
@@ -533,7 +603,10 @@ fn ai_thread(
             }
         }
 
-        let idle = paused.load(Ordering::Relaxed) || models.audio.is_none();
+        if models.text.is_some() && models.text_used.elapsed() > TEXT_MODEL_KEEP {
+            models.text = None;
+        }
+        let idle = paused.holding() || models.audio.is_none();
         if !idle {
             let batch = lib.pending_embeddings(MODEL_ID, 8).unwrap_or_default();
             if !batch.is_empty() {
@@ -552,23 +625,27 @@ fn ai_thread(
                         }
                     }
                 }
-                if !ok_clips.is_empty() {
-                    let model = models.audio.as_mut().expect("checked above");
-                    match model.embed_clips(&ok_clips) {
+                let model = models.audio.as_mut().expect("checked above");
+                let mut out = Vec::new();
+                let mut failed = None;
+                for (ids, clips) in ok_ids.chunks(EMBED_BATCH).zip(ok_clips.chunks(EMBED_BATCH)) {
+                    match model.embed_clips(clips) {
                         Ok(vecs) => {
-                            let mut out = Vec::new();
-                            for (id, v) in ok_ids.into_iter().zip(vecs) {
-                                let _ = lib.save_embedding(id, MODEL_ID, &v);
-                                out.push((id, v));
+                            for (id, v) in ids.iter().zip(vecs) {
+                                let _ = lib.save_embedding(*id, MODEL_ID, &v);
+                                out.push((*id, v));
                             }
-                            embedded_since_classify += out.len();
-                            let _ = ev.send(Event::Embedded(out));
                         }
-                        Err(e) => {
-                            let _ = ev.send(Event::Error(e.to_string()));
-                            std::thread::sleep(Duration::from_secs(2));
-                        }
+                        Err(e) => failed = Some(e),
                     }
+                }
+                if !out.is_empty() {
+                    embedded_since_classify += out.len();
+                    let _ = ev.send(Event::Embedded(out));
+                }
+                if let Some(e) = failed {
+                    let _ = ev.send(Event::Error(e.to_string()));
+                    std::thread::sleep(Duration::from_secs(2));
                 }
                 // Label as we go on big libraries, not only at the end.
                 if embedded_since_classify >= 2000 {
@@ -637,6 +714,7 @@ fn load_audio_model(models: &mut Models, ev: &Sender<Event>) {
 }
 
 fn embed_text(models: &mut Models, q: &str) -> Result<Vec<f32>, String> {
+    models.text_used = Instant::now();
     if models.text.is_none() && !models.text_failed {
         let model = models.dir.join("clap_text.onnx");
         let tok = models.dir.join("tokenizer.json");
@@ -661,8 +739,8 @@ fn embed_text(models: &mut Models, q: &str) -> Result<Vec<f32>, String> {
 /// Labels instrument and genre for every sample whose name didn't say, from
 /// the samples whose name or user did. Returns how many got a label.
 fn run_classifier(lib: &Library, models: &mut Models) -> anyhow::Result<usize> {
-    let (ids, data) = lib.embeddings(MODEL_ID, clap::DIM)?;
-    let index = VectorIndex::new(clap::DIM, ids, data);
+    // Read for this run only, and let go when it ends.
+    let index = lib.vector_index(MODEL_ID, clap::DIM)?;
     if index.is_empty() {
         return Ok(0);
     }

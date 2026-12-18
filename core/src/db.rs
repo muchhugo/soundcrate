@@ -712,6 +712,12 @@ impl Library {
     /// Values that appear in a column, with how many visible samples have
     /// each, most common first. `column` is one of instrument, genre, pack.
     pub fn facet(&self, column: &str) -> Result<Vec<(String, i64)>> {
+        self.facet_in(column, None)
+    }
+
+    /// Like [`Library::facet`], counting only one pack's samples when
+    /// `pack` names its library folder and folder.
+    pub fn facet_in(&self, column: &str, pack: Option<(i64, &str)>) -> Result<Vec<(String, i64)>> {
         let col = match column {
             "instrument" => "f.instrument",
             "genre" => "f.genre",
@@ -722,10 +728,15 @@ impl Library {
         let sql = format!(
             "SELECT {col}, count(*) FROM files f JOIN roots r ON r.id = f.root_id
              WHERE f.missing = 0 AND r.online = 1 AND {col} IS NOT NULL
+               AND (?1 IS NULL OR (f.root_id = ?1 AND f.pack_dir = ?2))
              GROUP BY {col} ORDER BY count(*) DESC, {col}"
         );
+        let (root, dir) = match pack {
+            Some((r, d)) => (Some(r), Some(d)),
+            None => (None, None),
+        };
         let mut st = self.conn.prepare(&sql)?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = st.query_map(rusqlite::params![root, dir], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -909,7 +920,7 @@ impl Library {
         self.conn.execute(
             "INSERT INTO embeddings (file_id, model, vector) VALUES (?1, ?2, ?3)
              ON CONFLICT(file_id) DO UPDATE SET model = ?2, vector = ?3",
-            params![id, model, floats_to_blob(v)],
+            params![id, model, vector_to_blob(v)],
         )?;
         Ok(())
     }
@@ -917,23 +928,47 @@ impl Library {
     /// Every stored vector of `model` for visible samples: the ids and one
     /// flat array, `dim` floats per id.
     pub fn embeddings(&self, model: &str, dim: usize) -> Result<(Vec<i64>, Vec<f32>)> {
+        let mut ids = Vec::new();
+        let mut flat = Vec::new();
+        self.each_embedding(model, dim, |id, v| {
+            ids.push(id);
+            flat.extend_from_slice(v);
+        })?;
+        Ok((ids, flat))
+    }
+
+    /// Calls `f` with every stored vector of `model` for visible samples, one
+    /// at a time, so a big library's vectors needn't all be in memory.
+    pub fn each_embedding(
+        &self,
+        model: &str,
+        dim: usize,
+        mut f: impl FnMut(i64, &[f32]),
+    ) -> Result<()> {
         let mut st = self.conn.prepare(
             "SELECT e.file_id, e.vector FROM embeddings e JOIN files f ON f.id = e.file_id
              JOIN roots r ON r.id = f.root_id
              WHERE e.model = ?1 AND f.missing = 0 AND r.online = 1 ORDER BY e.file_id",
         )?;
-        let mut ids = Vec::new();
-        let mut flat = Vec::new();
         let mut rows = st.query([model])?;
         while let Some(r) = rows.next()? {
-            let blob: Vec<u8> = r.get(1)?;
-            let v = blob_to_floats(&blob);
-            if v.len() == dim {
-                ids.push(r.get(0)?);
-                flat.extend_from_slice(&v);
+            let blob = r.get_ref(1)?.as_blob()?;
+            if let Some(v) = blob_to_vector(blob, dim) {
+                f(r.get(0)?, &v);
             }
         }
-        Ok((ids, flat))
+        Ok(())
+    }
+
+    /// The library's vectors of `model` as a similarity index, read in two
+    /// passes (the average first) so only the small index is ever whole in
+    /// memory.
+    pub fn vector_index(&self, model: &str, dim: usize) -> Result<crate::similar::VectorIndex> {
+        let mut mean = crate::similar::MeanBuilder::new(dim);
+        self.each_embedding(model, dim, |_, v| mean.add(v))?;
+        let mut index = crate::similar::VectorIndex::with_mean(dim, &mean);
+        self.each_embedding(model, dim, |id, v| index.insert(id, v))?;
+        Ok(index)
     }
 
     // ---- labels -----------------------------------------------------------
@@ -1513,32 +1548,120 @@ fn fts_query(text: &str) -> Option<String> {
     )
 }
 
-fn floats_to_blob(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+/// A float as a 16-bit half float, rounded to the nearest. Plenty for an
+/// AI vector, at half the space on disk.
+fn f32_to_f16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let man = b & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let full = man | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let m = (full + (1 << (shift - 1))) >> shift;
+        return sign | m as u16;
+    }
+    let v = ((e as u32) << 10 | (man >> 13)) + ((man >> 12) & 1);
+    sign | v as u16
 }
 
-fn blob_to_floats(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = u32::from((h >> 10) & 0x1f);
+    let man = u32::from(h & 0x3ff);
+    match exp {
+        0 => {
+            let v = man as f32 * (1.0 / 16_777_216.0);
+            if sign != 0 { -v } else { v }
+        }
+        0x1f => f32::from_bits(sign | 0x7f80_0000 | (man << 13)),
+        _ => f32::from_bits(sign | ((exp + 112) << 23) | (man << 13)),
+    }
+}
+
+/// A vector as half floats.
+fn vector_to_blob(v: &[f32]) -> Vec<u8> {
+    v.iter()
+        .flat_map(|f| f32_to_f16(*f).to_le_bytes())
         .collect()
 }
 
+/// A stored vector of `dim` numbers, as half floats or, from before 0.1.0
+/// was redone, as full floats.
+fn blob_to_vector(b: &[u8], dim: usize) -> Option<Vec<f32>> {
+    if b.len() == dim * 2 {
+        Some(
+            b.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16_to_f32(u16::from_le_bytes(*c)))
+                .collect(),
+        )
+    } else if b.len() == dim * 4 {
+        Some(
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect(),
+        )
+    } else {
+        None
+    }
+}
+
+/// Marks the waveform format with one height per point; the second one
+/// says a padding byte follows the last point.
+const PEAKS_HEIGHTS: u8 = 1;
+const PEAKS_HEIGHTS_PADDED: u8 = 2;
+
+/// A waveform as one byte per point: how far it reaches from the middle,
+/// drawn the same up and down. The first byte says the format; an older
+/// waveform has two bytes per point (low and high) and an even length.
 fn peaks_to_blob(peaks: &[(f32, f32)]) -> Vec<u8> {
-    // One byte per value is plenty for a drawing.
-    peaks
-        .iter()
-        .flat_map(|&(lo, hi)| {
-            [
-                (lo.clamp(-1.0, 1.0) * 127.0) as i8 as u8,
-                (hi.clamp(-1.0, 1.0) * 127.0) as i8 as u8,
-            ]
-        })
-        .collect()
+    let mut out = Vec::with_capacity(peaks.len() + 2);
+    // An odd length tells it apart from the older format.
+    let pad = peaks.len() % 2 == 1;
+    out.push(if pad {
+        PEAKS_HEIGHTS_PADDED
+    } else {
+        PEAKS_HEIGHTS
+    });
+    out.extend(peaks.iter().map(|&(lo, hi)| {
+        let h = lo.abs().max(hi.abs());
+        if h.is_finite() {
+            (h.min(1.0) * 255.0).round() as u8
+        } else {
+            0
+        }
+    }));
+    if pad {
+        out.push(0);
+    }
+    out
 }
 
 fn blob_to_peaks(b: &[u8]) -> Vec<(f32, f32)> {
+    if b.len() % 2 == 1 && matches!(b.first(), Some(&(PEAKS_HEIGHTS | PEAKS_HEIGHTS_PADDED))) {
+        let end = b.len() - usize::from(b[0] == PEAKS_HEIGHTS_PADDED);
+        return b[1..end]
+            .iter()
+            .map(|&h| {
+                let h = f32::from(h) / 255.0;
+                (-h, h)
+            })
+            .collect();
+    }
     b.as_chunks::<2>()
         .0
         .iter()
@@ -1656,6 +1779,13 @@ mod tests {
             })
             .unwrap();
         assert_eq!(in_trap.len(), 2);
+        // A pack's filter counts only count its own samples.
+        let kinds = lib.facet_in("kind", Some((root, "Trap Pack"))).unwrap();
+        let all: i64 = kinds.iter().map(|(_, n)| n).sum();
+        assert!(all <= 2, "{kinds:?}");
+        let packs_in_trap = lib.facet_in("pack", Some((root, "Trap Pack"))).unwrap();
+        assert_eq!(packs_in_trap.len(), 1);
+        assert_eq!(lib.facet("pack").unwrap().len(), 3);
     }
 
     #[test]
@@ -1855,6 +1985,39 @@ mod tests {
             .unwrap();
         assert_eq!(lib.query(&Query::default()).unwrap().len(), 1);
         assert_eq!(lib.purge_missing().unwrap(), 1);
+    }
+
+    #[test]
+    fn half_floats_and_waveforms_round_trip() {
+        for x in [
+            0.0f32, 1.0, -1.0, 0.5, 0.1234, -0.0421, 1e-5, -3e-7, 65504.0,
+        ] {
+            let back = f16_to_f32(f32_to_f16(x));
+            assert!(
+                (back - x).abs() <= x.abs() / 1000.0 + 1e-7,
+                "{x} came back {back}"
+            );
+        }
+        let v = [0.25f32, -0.5, 0.0];
+        assert_eq!(blob_to_vector(&vector_to_blob(&v), 3).unwrap(), v);
+        // Vectors stored as full floats still read.
+        let old: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        assert_eq!(blob_to_vector(&old, 3).unwrap(), v);
+        assert!(blob_to_vector(&old, 5).is_none());
+
+        let peaks = [(-0.5, 0.25), (-0.1, 0.9), (0.0, 0.0)];
+        let blob = peaks_to_blob(&peaks);
+        assert_eq!(blob.len() % 2, 1);
+        let back = blob_to_peaks(&blob);
+        assert_eq!(back.len(), 3);
+        assert_eq!(blob_to_peaks(&peaks_to_blob(&peaks[..2])).len(), 2);
+        assert!((back[0].1 - 0.5).abs() < 0.01 && (back[0].0 + 0.5).abs() < 0.01);
+        assert!((back[1].1 - 0.9).abs() < 0.01);
+        // The older two bytes per point still read.
+        let old = [(-64i8) as u8, 32u8, 0, 127];
+        let back = blob_to_peaks(&old);
+        assert_eq!(back.len(), 2);
+        assert!((back[1].1 - 1.0).abs() < 0.01);
     }
 
     #[test]

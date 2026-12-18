@@ -1,56 +1,139 @@
-//! The app's colours, taken from the logo: warm ink, paper, crate wood and
-//! the green of the record labels. Flat colours only, no gradients.
+//! The app's colours: solid black and white, in a dark and a light version.
+//! Flat colours only, no gradients. Each colour is a function, because the
+//! theme can change while the app runs.
+#![allow(non_snake_case)]
 
-/// Window background (the logo's ink).
-pub const BG: u32 = 0x1c1a17;
-/// Side bar, top bar and other panels.
-pub const PANEL: u32 = 0x23201c;
-/// Search box, inputs and the waveform's well.
-pub const FIELD: u32 = 0x141210;
-pub const BORDER: u32 = 0x34302a;
-pub const ROW_HOVER: u32 = 0x2a2622;
-/// The selected row, tinted with crate wood.
-pub const ROW_SELECTED: u32 = 0x3a2c1f;
-pub const BUTTON: u32 = 0x2c2823;
-pub const BUTTON_HOVER: u32 = 0x36312b;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Main text (the logo's paper).
-pub const TEXT: u32 = 0xf2e9da;
-pub const DIM: u32 = 0xaea392;
-pub const FAINT: u32 = 0x766d60;
+static DARK: AtomicBool = AtomicBool::new(true);
 
-/// The accent (the crate's front board).
-pub const ACCENT: u32 = 0xe0822f;
-pub const ACCENT_HOVER: u32 = 0xf19d4c;
-/// Text on the accent.
-pub const ON_ACCENT: u32 = 0x1c1a17;
-/// The accent with alpha, for the chosen side bar item.
-pub const ACCENT_SOFT: u32 = 0xe0822f38;
-/// The accent with alpha, for the kept section of the waveform.
-pub const SECTION: u32 = 0xe0822f40;
-/// The accent with alpha, for selected text.
-pub const SELECTION: u32 = 0xe0822f66;
+/// Picks the dark or the light colours for everything drawn from now on.
+pub fn set_dark(dark: bool) {
+    DARK.store(dark, Ordering::Relaxed);
+}
 
-/// Labels the AI suggested (the green of the record labels).
-pub const AI: u32 = 0x8fd43a;
-pub const AI_SOFT: u32 = 0x8fd43a22;
-/// Labels the user set (the crate's light wood).
-pub const USER: u32 = 0xf7c27e;
+pub fn is_dark() -> bool {
+    DARK.load(Ordering::Relaxed)
+}
 
-/// The waveform before and after the play head.
-pub const WAVE: u32 = 0x6e665a;
-pub const WAVE_PLAYED: u32 = 0xf7c27e;
-pub const PLAYHEAD: u32 = 0xf2e9da;
+macro_rules! colour {
+    ($(#[$doc:meta])* $name:ident, $dark:expr, $light:expr) => {
+        $(#[$doc])*
+        pub fn $name() -> u32 {
+            if is_dark() { $dark } else { $light }
+        }
+    };
+}
 
-/// Dims the app behind a dialog.
-pub const OVERLAY: u32 = 0x00000099;
+colour!(
+    /// Window background, side bar, top bar and player.
+    BG,
+    0x0f0f0f,
+    0xffffff
+);
+colour!(PANEL, 0x0f0f0f, 0xffffff);
+colour!(
+    /// Search box, inputs and menus.
+    FIELD,
+    0x1a1a1a,
+    0xf4f4f4
+);
+colour!(BORDER, 0x262626, 0xe6e6e6);
+colour!(ROW_HOVER, 0x1a1a1a, 0xf4f4f4);
+colour!(ROW_SELECTED, 0x232323, 0xe9e9e9);
+colour!(BUTTON, 0x1a1a1a, 0xf4f4f4);
+colour!(BUTTON_HOVER, 0x262626, 0xe6e6e6);
 
-/// Flat colours for packs without a cover, with the text colour on each.
-pub const COVERS: [(u32, u32); 6] = [
-    (0xa8542a, 0xf2e9da),
-    (0x6b7a35, 0xf2e9da),
-    (0xc99a2e, 0x1c1a17),
-    (0x8a5a44, 0xf2e9da),
-    (0x4f6b3a, 0xf2e9da),
-    (0xd9cbb3, 0x1c1a17),
-];
+colour!(
+    /// Main text.
+    TEXT,
+    0xededed,
+    0x111111
+);
+colour!(DIM, 0x9a9a9a, 0x5e5e5e);
+colour!(FAINT, 0x6a6a6a, 0x8f8f8f);
+
+colour!(
+    /// The accent is the text colour itself: chosen things are inverted.
+    ACCENT,
+    0xededed,
+    0x111111
+);
+colour!(ACCENT_HOVER, 0xffffff, 0x000000);
+colour!(
+    /// Text on the accent.
+    ON_ACCENT,
+    0x0f0f0f,
+    0xffffff
+);
+colour!(
+    /// The chosen side bar item.
+    ACCENT_SOFT,
+    0x1e1e1eff,
+    0xf0f0f0ff
+);
+colour!(
+    /// The kept section of the waveform (with alpha).
+    SECTION,
+    0xededed26,
+    0x1111111f
+);
+colour!(
+    /// Selected text (with alpha).
+    SELECTION,
+    0xededed4d,
+    0x11111133
+);
+
+colour!(
+    /// Labels the AI suggested.
+    AI,
+    0x9a9a9a,
+    0x5e5e5e
+);
+colour!(AI_SOFT, 0xededed14, 0x1111110f);
+colour!(
+    /// Labels the user set.
+    USER,
+    0xededed,
+    0x111111
+);
+
+colour!(
+    /// The waveform before and after the play head.
+    WAVE,
+    0x4a4a4a,
+    0xc2c2c2
+);
+colour!(WAVE_PLAYED, 0xededed, 0x111111);
+colour!(PLAYHEAD, 0xededed, 0x111111);
+
+colour!(
+    /// Dims the app behind a dialog (with alpha).
+    OVERLAY,
+    0x000000a6,
+    0x00000059
+);
+
+/// Grey covers for packs without one, with the text colour on each.
+pub fn COVERS() -> [(u32, u32); 6] {
+    if is_dark() {
+        [
+            (0x2a2a2a, 0xededed),
+            (0x333333, 0xededed),
+            (0x242424, 0xededed),
+            (0x3b3b3b, 0xededed),
+            (0x2e2e2e, 0xededed),
+            (0x444444, 0xededed),
+        ]
+    } else {
+        [
+            (0xe4e4e4, 0x111111),
+            (0xdadada, 0x111111),
+            (0xececec, 0x111111),
+            (0xd2d2d2, 0x111111),
+            (0xe0e0e0, 0x111111),
+            (0xcacaca, 0x111111),
+        ]
+    }
+}

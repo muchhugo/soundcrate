@@ -104,17 +104,20 @@ fn audio(cmd: &str, args: Args) -> Result<()> {
     match cmd {
         "embed" => write_json(&rows, args.out.as_deref())?,
         "similar" => {
-            for a in &rows {
-                let mut near: Vec<(f32, &str)> = rows
-                    .iter()
-                    .filter(|b| b.file != a.file)
-                    .map(|b| (clap::cosine(&a.embedding, &b.embedding), b.file.as_str()))
-                    .collect();
-                near.sort_by(|x, y| y.0.total_cmp(&x.0));
+            // The app compares vectors centered on the library's average;
+            // the plain cosine comes after it, to see the difference.
+            let ids: Vec<i64> = (0..rows.len() as i64).collect();
+            let flat: Vec<f32> = rows.iter().flat_map(|r| r.embedding.clone()).collect();
+            let index = soundcrate_core::similar::VectorIndex::new(clap::DIM, ids, flat);
+            for (i, a) in rows.iter().enumerate() {
+                let near = index.nearest(&a.embedding, 3, Some(i as i64));
                 let top: Vec<String> = near
                     .iter()
-                    .take(3)
-                    .map(|(s, f)| format!("{} ({s:.3})", name(f)))
+                    .map(|(j, s)| {
+                        let b = &rows[*j as usize];
+                        let raw = clap::cosine(&a.embedding, &b.embedding);
+                        format!("{} ({s:.3}, plain {raw:.3})", name(&b.file))
+                    })
                     .collect();
                 println!("{}: {}", name(&a.file), top.join(", "));
             }

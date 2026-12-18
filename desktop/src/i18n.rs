@@ -195,9 +195,9 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "usable_now",
-        "Já dá pra buscar e tocar. O resto entra sozinho.",
-        "You can already search and play. The rest comes in on its own.",
-        "Ya puedes buscar y reproducir. El resto entra solo.",
+        "Já dá pra buscar e tocar.",
+        "You can already search and play.",
+        "Ya puedes buscar y reproducir.",
     ),
     ("reading", "Lendo", "Reading", "Leyendo"),
     ("general", "Geral", "General", "General"),
@@ -591,7 +591,197 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("version", "Versão", "Version", "Versión"),
     ("bpm_any", "Qualquer BPM", "Any BPM", "Cualquier BPM"),
     ("none", "Nenhum", "None", "Ninguno"),
+    (
+        "menu_about",
+        "Sobre o Soundcrate",
+        "About Soundcrate",
+        "Acerca de Soundcrate",
+    ),
+    (
+        "menu_updates",
+        "Procurar atualizações…",
+        "Check for updates…",
+        "Buscar actualizaciones…",
+    ),
+    ("menu_settings", "Ajustes…", "Settings…", "Ajustes…"),
+    (
+        "menu_hide",
+        "Ocultar Soundcrate",
+        "Hide Soundcrate",
+        "Ocultar Soundcrate",
+    ),
+    (
+        "menu_hide_others",
+        "Ocultar outros",
+        "Hide others",
+        "Ocultar otros",
+    ),
+    ("menu_show_all", "Mostrar tudo", "Show all", "Mostrar todo"),
+    (
+        "menu_quit",
+        "Sair do Soundcrate",
+        "Quit Soundcrate",
+        "Salir de Soundcrate",
+    ),
+    ("menu_file", "Arquivo", "File", "Archivo"),
+    (
+        "menu_add_folder",
+        "Adicionar pasta…",
+        "Add folder…",
+        "Añadir carpeta…",
+    ),
+    (
+        "menu_new_collection",
+        "Nova coleção",
+        "New collection",
+        "Nueva colección",
+    ),
+    ("copy_path", "Copiar caminho", "Copy path", "Copiar ruta"),
+    (
+        "show_in_finder",
+        "Mostrar no Finder",
+        "Show in Finder",
+        "Mostrar en Finder",
+    ),
+    ("menu_view", "Ver", "View", "Ver"),
+    ("theme", "Tema", "Theme", "Tema"),
+    ("theme_system", "Sistema", "System", "Sistema"),
+    ("theme_light", "Claro", "Light", "Claro"),
+    ("theme_dark", "Escuro", "Dark", "Oscuro"),
+    (
+        "theme_hint",
+        "Sistema segue o modo claro ou escuro do computador.",
+        "System follows your computer's light or dark mode.",
+        "Sistema sigue el modo claro u oscuro del ordenador.",
+    ),
+    ("menu_play", "Tocar", "Play", "Reproducir"),
+    (
+        "menu_play_pause",
+        "Tocar ou pausar",
+        "Play or pause",
+        "Reproducir o pausar",
+    ),
+    ("menu_next", "Próximo", "Next", "Siguiente"),
+    ("menu_previous", "Anterior", "Previous", "Anterior"),
+    (
+        "menu_volume_up",
+        "Aumentar volume",
+        "Volume up",
+        "Subir volumen",
+    ),
+    (
+        "menu_volume_down",
+        "Diminuir volume",
+        "Volume down",
+        "Bajar volumen",
+    ),
+    (
+        "list_size",
+        "Tamanho da lista",
+        "List size",
+        "Tamaño de la lista",
+    ),
+    ("list_normal", "Normal", "Normal", "Normal"),
+    ("list_compact", "Compacta", "Compact", "Compacta"),
+    (
+        "list_size_hint",
+        "A compacta mostra mais sons de uma vez.",
+        "Compact shows more sounds at once.",
+        "La compacta muestra más sonidos a la vez.",
+    ),
+    (
+        "pace",
+        "Ritmo da análise",
+        "Analysis pace",
+        "Ritmo del análisis",
+    ),
+    ("pace_light", "Leve", "Light", "Ligero"),
+    ("pace_fast", "Rápida", "Fast", "Rápido"),
+    (
+        "pace_hint",
+        "Leve deixa o computador livre pra você trabalhar. Rápida termina antes e usa mais o processador.",
+        "Light leaves your computer free while you work. Fast finishes sooner and uses more of the processor.",
+        "Ligero deja el ordenador libre mientras trabajas. Rápido termina antes y usa más el procesador.",
+    ),
+    (
+        "battery_pause",
+        "Pausar quando estiver na bateria",
+        "Pause while on battery",
+        "Pausar cuando use la batería",
+    ),
+    (
+        "disk_space",
+        "Espaço no disco",
+        "Disk space",
+        "Espacio en disco",
+    ),
+    (
+        "disk_hint",
+        "Os seus sons ficam onde estão. O Soundcrate só guarda o que descobriu sobre eles.",
+        "Your sounds stay where they are. Soundcrate only keeps what it learned about them.",
+        "Tus sonidos se quedan donde están. Soundcrate solo guarda lo que aprendió de ellos.",
+    ),
+    (
+        "disk_data",
+        "Biblioteca, ondas e capas",
+        "Library, waveforms and covers",
+        "Biblioteca, ondas y portadas",
+    ),
+    ("measuring", "Medindo…", "Measuring…", "Midiendo…"),
+    (
+        "on_battery",
+        "Pausado na bateria",
+        "Paused on battery",
+        "En pausa con batería",
+    ),
+    ("more", "Mais", "More", "Más"),
+    (
+        "this_sound_is",
+        "Este som é",
+        "This sound is",
+        "Este sonido es",
+    ),
+    (
+        "add_to_collection",
+        "Adicionar à coleção",
+        "Add to collection",
+        "Añadir a colección",
+    ),
+    (
+        "no_collections_yet",
+        "Nenhuma coleção ainda",
+        "No collections yet",
+        "Aún no hay colecciones",
+    ),
+    (
+        "play_pack",
+        "Tocar o pack",
+        "Play the pack",
+        "Reproducir el pack",
+    ),
+    ("volume", "Volume", "Volume", "Volumen"),
+    (
+        "all_types",
+        "One shots e loops",
+        "One shots and loops",
+        "One shots y loops",
+    ),
+    ("check_now", "Procurar agora", "Check now", "Buscar ahora"),
+    ("updates", "Atualizações", "Updates", "Actualizaciones"),
+    ("auto_value", "Automático", "Automatic", "Automático"),
 ];
+
+/// "Show in Finder" on a Mac, "Show in folder" elsewhere.
+pub fn reveal_text(lang: Lang) -> &'static str {
+    t(
+        lang,
+        if cfg!(target_os = "macos") {
+            "show_in_finder"
+        } else {
+            "show_in_folder"
+        },
+    )
+}
 
 /// A whole number with the separator people expect: 120.500 in Portuguese
 /// and Spanish, 120,500 in English.

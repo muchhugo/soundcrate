@@ -8,13 +8,16 @@
 //! the filters or the library change, and leaves all slow work to [`engine`].
 
 mod assets;
+mod commands;
 mod covers;
 mod download;
 mod drag_out;
 mod engine;
 mod fonts;
 mod i18n;
+mod menus;
 mod player;
+mod power;
 mod text_input;
 mod theme;
 mod view;
@@ -47,6 +50,8 @@ use text_input::{InputEvent, TextInput};
 
 /// How far the pointer moves with the button down before a click becomes a drag.
 const DRAG_START: f32 = 6.0;
+/// How long a message shows over the list.
+const STATUS_SHOWN: Duration = Duration::from_secs(6);
 /// How many results "similar sounds" and "search by sound" show.
 const SIMILAR_RESULTS: usize = 300;
 
@@ -59,9 +64,76 @@ actions!(
         ToggleFavorite,
         FindSimilar,
         FocusSearch,
-        Escape
+        Escape,
+        About,
+        OpenSettings,
+        CheckUpdates,
+        Quit,
+        Hide,
+        HideOthers,
+        ShowAll,
+        AddFolder,
+        NewCollection,
+        RevealSample,
+        CopyPath,
+        ShowSounds,
+        ShowPacks,
+        ShowFavorites,
+        ThemeSystem,
+        ThemeLight,
+        ThemeDark,
+        LangPt,
+        LangEn,
+        LangEs,
+        VolumeUp,
+        VolumeDown
     ]
 );
+
+/// How many samples have each instrument, genre and kind.
+pub struct Facets {
+    pub instruments: Vec<(String, i64)>,
+    pub genres: Vec<(String, i64)>,
+    pub kinds: Vec<(String, i64)>,
+}
+
+/// The filter whose menu is open under its button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterMenu {
+    Instrument,
+    Genre,
+    Key,
+    Bpm,
+    Kind,
+}
+
+/// Which colours the app uses: the computer's choice, or always one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePref {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePref {
+    pub const ALL: [ThemePref; 3] = [ThemePref::System, ThemePref::Light, ThemePref::Dark];
+
+    fn code(self) -> &'static str {
+        match self {
+            ThemePref::System => "system",
+            ThemePref::Light => "light",
+            ThemePref::Dark => "dark",
+        }
+    }
+
+    fn from_code(code: &str) -> Self {
+        match code {
+            "light" => ThemePref::Light,
+            "dark" => ThemePref::Dark,
+            _ => ThemePref::System,
+        }
+    }
+}
 
 /// The page the window shows, picked in the sidebar or by opening a pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,12 +215,10 @@ pub struct Browser {
     covers_busy: bool,
     /// Short waveforms for the rows on screen, by sample.
     pub mini_waves: HashMap<i64, Option<Vec<f32>>>,
-    pub filter_panel: bool,
-    /// The window is too narrow for the filters beside the list, so they
-    /// open over it instead, and the rows drop their short waveform.
+    /// The filter whose menu is open, if any.
+    pub filter_menu: Option<FilterMenu>,
+    /// The window is narrow, so the rows drop their short waveform.
     pub narrow: bool,
-    /// The filters are open over the list in a narrow window.
-    pub filter_overlay: bool,
     /// Minor or major, for the next key picked in the filters.
     pub key_minor: bool,
     pub query: Query,
@@ -177,8 +247,28 @@ pub struct Browser {
     /// Loops and one shots in the library, for the type tabs.
     pub kinds: Vec<(String, i64)>,
     pub collection_input: Option<Entity<TextInput>>,
+    /// The sample whose "more" menu is open, if any.
+    pub row_menu: Option<i64>,
+    /// The part of that menu that is open: "instrument", "genre" or
+    /// "collection".
     pub correcting: Option<&'static str>,
+    /// A short message, shown for a few seconds over the bottom of the list.
     pub status: SharedString,
+    status_seen: SharedString,
+    status_at: Instant,
+    pub theme: ThemePref,
+    /// Shorter rows in the list.
+    pub compact: bool,
+    /// Space the app's data and its AI model take on disk, once measured.
+    pub disk: Option<(u64, u64)>,
+    /// The filter counts of the pack the window shows, which replace the
+    /// library's counts there.
+    pub pack_facets: Option<Facets>,
+    /// The sample in the player, kept when the list moves to a page
+    /// without it.
+    pub player_row: Option<Row>,
+    /// The menu that a click outside it closed last, and when.
+    closed_menu: Option<(&'static str, Instant)>,
     pub stats: Stats,
     pub model: ModelState,
     pub index: Arc<VectorIndex>,
@@ -188,6 +278,11 @@ pub struct Browser {
     pub project_key: Option<(u8, bool)>,
     pub waveform: Option<(i64, Vec<(f32, f32)>)>,
     pub wave_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where the volume slider was drawn, for clicks and drags on it.
+    pub volume_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    volume_drag: bool,
+    /// The volume to go back to when sound is turned on again.
+    volume_before_mute: f32,
     /// The section picked on the waveform, as fractions of the length.
     pub selection: Option<(f32, f32)>,
     selecting: Option<f32>,
@@ -214,6 +309,12 @@ pub struct Browser {
     vector_backlog: Vec<(i64, Vec<f32>)>,
     /// A sample whose similar sounds were asked for before the AI heard it.
     pub hearing: Option<(i64, String)>,
+    /// Where to jump once the sample being prepared starts playing.
+    seek_after: Option<f32>,
+    /// Analysis uses most of the processor ("fast") or part of it.
+    pub analysis_fast: bool,
+    /// Analysis waits while the computer runs on its battery.
+    pub battery_pause: bool,
 }
 
 /// What the sidebar shows, read in one go.
@@ -299,7 +400,11 @@ impl Browser {
         })
         .detach();
 
-        let engine = match Engine::start(db_path.clone()) {
+        let theme = ThemePref::from_code(&lib.setting("theme").ok().flatten().unwrap_or_default());
+        let compact = lib.setting("compact").ok().flatten().as_deref() == Some("1");
+        let analysis_fast = lib.setting("analysis_fast").ok().flatten().as_deref() == Some("1");
+        let battery_pause = lib.setting("battery_pause").ok().flatten().as_deref() != Some("0");
+        let engine = match Engine::start(db_path.clone(), analysis_fast, battery_pause) {
             Ok(e) => Some(e),
             Err(e) => {
                 eprintln!("background work didn't start: {e}");
@@ -323,9 +428,8 @@ impl Browser {
             covers: HashMap::new(),
             covers_busy: false,
             mini_waves: HashMap::new(),
-            filter_panel: true,
+            filter_menu: None,
             narrow: false,
-            filter_overlay: false,
             key_minor: true,
             query: Query::default(),
             mode: Mode::Normal,
@@ -348,8 +452,17 @@ impl Browser {
             all_instruments: false,
             kinds: Vec::new(),
             collection_input: None,
+            row_menu: None,
             correcting: None,
-            status: t(lang, "drag_hint").into(),
+            status: SharedString::default(),
+            status_seen: SharedString::default(),
+            status_at: Instant::now(),
+            theme,
+            compact,
+            disk: None,
+            pack_facets: None,
+            player_row: None,
+            closed_menu: None,
             stats: Stats::default(),
             model: ModelState::Missing,
             index: Arc::new(VectorIndex::new(soundcrate_core::clap::DIM, vec![], vec![])),
@@ -359,6 +472,9 @@ impl Browser {
             project_key,
             waveform: None,
             wave_bounds: Rc::new(Cell::new(None)),
+            volume_bounds: Rc::new(Cell::new(None)),
+            volume_drag: false,
+            volume_before_mute: 0.8,
             selection: None,
             selecting: None,
             prepared: None,
@@ -377,7 +493,19 @@ impl Browser {
             last_stats: Instant::now(),
             vector_backlog: Vec::new(),
             hearing: None,
+            seek_after: None,
+            analysis_fast,
+            battery_pause,
         };
+        if let Some(v) = this
+            .lib
+            .setting("volume")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<f32>().ok())
+        {
+            this.player.set_volume(v);
+        }
         // The folders show at once; packs and counts follow.
         this.roots = this.lib.roots().unwrap_or_default();
         this.refresh_sidebar();
@@ -385,6 +513,9 @@ impl Browser {
         this.load_index(cx);
         this.reload(cx);
         window.focus(&this.focus, cx);
+        menus::set(cx, lang, theme);
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
 
         // Pick up what the background threads report, and redraw the
         // playhead, a few times a second.
@@ -406,6 +537,15 @@ impl Browser {
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
+        // A message shows for a few seconds, then goes.
+        if self.status != self.status_seen {
+            self.status_seen = self.status.clone();
+            self.status_at = Instant::now();
+        } else if !self.status.is_empty() && self.status_at.elapsed() > STATUS_SHOWN {
+            self.status = SharedString::default();
+            self.status_seen = SharedString::default();
+            changed = true;
+        }
         let mut reload = false;
         let events: Vec<Event> = self
             .engine
@@ -680,20 +820,17 @@ impl Browser {
         let db = self.db_path.clone();
         let task = cx.background_spawn(async move {
             let lib = Library::open(&db).ok()?;
-            let (ids, data) = lib
-                .embeddings(engine::MODEL_ID, soundcrate_core::clap::DIM)
-                .ok()?;
-            Some(VectorIndex::new(soundcrate_core::clap::DIM, ids, data))
+            lib.vector_index(engine::MODEL_ID, soundcrate_core::clap::DIM)
+                .ok()
         });
         cx.spawn(async move |this, cx| {
             if let Some(mut index) = task.await {
                 this.update(cx, |this, cx| {
                     // Vectors that arrived meanwhile are kept.
                     for id in this.index.ids.clone() {
-                        if index.get(id).is_none()
-                            && let Some(v) = this.index.get(id)
+                        if !index.contains(id)
+                            && let Some(v) = this.index.vector(id)
                         {
-                            let v = v.to_vec();
                             index.insert(id, &v);
                         }
                     }
@@ -756,6 +893,9 @@ impl Browser {
             Mode::Similar { id, .. } => Some(*id),
             _ => None,
         };
+        // A phrase is ranked by plain similarity: text vectors sit apart from
+        // the sounds, so centering on the sounds' average means nothing there.
+        let phrase = matches!(self.mode, Mode::Phrase { .. });
         let index = self.index.clone();
         let task = cx.background_spawn(async move {
             let lib = Library::open(&db)?;
@@ -769,7 +909,11 @@ impl Browser {
             };
             // The closest sounds first, then only those are read; asking
             // for more than shown, since filters may drop some.
-            let nearest = index.nearest(&v, SIMILAR_RESULTS * 4, exclude);
+            let nearest = if phrase {
+                index.nearest_raw(&v, SIMILAR_RESULTS * 4, exclude)
+            } else {
+                index.nearest(&v, SIMILAR_RESULTS * 4, exclude)
+            };
             q.ids = Some(nearest.iter().map(|(id, _)| *id).collect());
             let by_id: HashMap<i64, Row> = lib.query(&q)?.into_iter().map(|r| (r.id, r)).collect();
             let mut out = Vec::new();
@@ -881,6 +1025,17 @@ impl Browser {
     }
 
     fn show_place(&mut self, cx: &mut Context<Self>) {
+        self.pack_facets = match &self.place {
+            Place::Pack { root, dir } => {
+                let pack = Some((*root, dir.as_ref()));
+                Some(Facets {
+                    instruments: self.lib.facet_in("instrument", pack).unwrap_or_default(),
+                    genres: self.lib.facet_in("genre", pack).unwrap_or_default(),
+                    kinds: self.lib.facet_in("kind", pack).unwrap_or_default(),
+                })
+            }
+            _ => None,
+        };
         self.mode = Mode::Normal;
         self.settings = None;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -1024,6 +1179,9 @@ impl Browser {
     pub fn open_settings(&mut self, section: Section, cx: &mut Context<Self>) {
         self.settings = Some(section);
         self.sort_menu = false;
+        if section == Section::Library {
+            self.measure_disk(cx);
+        }
         cx.notify();
     }
 
@@ -1040,7 +1198,13 @@ impl Browser {
             self.correcting = None;
         }
         self.selected = Some(id);
+        if let Some(r) = self.row_index(id).and_then(|i| self.rows.get(i)) {
+            self.player_row = Some(r.clone());
+        }
         self.waveform = self.lib.waveform(id).ok().flatten().map(|w| (id, w));
+        if self.waveform.is_none() {
+            self.draw_wave_now(id, cx);
+        }
         if let Some(ix) = self.row_index(id) {
             self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
         }
@@ -1050,8 +1214,52 @@ impl Browser {
         cx.notify();
     }
 
+    /// Reads a sample the analysis hasn't reached yet, for the player's
+    /// waveform. Only kept while it's selected; the analysis stores its own.
+    fn draw_wave_now(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .row_index(id)
+            .and_then(|i| self.rows.get(i))
+            .map(|r| r.path.clone())
+        else {
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            let audio = audio::decode_mono(&path, Some(300.0)).ok()?;
+            Some(soundcrate_core::analysis::waveform_peaks(
+                &audio.samples,
+                engine::WAVEFORM_POINTS,
+            ))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some(peaks) = task.await {
+                this.update(cx, |this, cx| {
+                    if this.selected == Some(id) && this.waveform.is_none() {
+                        this.waveform = Some((id, peaks));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        self.player.set_volume(volume);
+        let _ = self
+            .lib
+            .set_setting("volume", &format!("{:.2}", self.player.volume()));
+        cx.notify();
+    }
+
     pub fn play(&mut self, id: i64, cx: &mut Context<Self>) {
-        let Some(row) = self.row_index(id).and_then(|i| self.rows.get(i)).cloned() else {
+        let Some(row) = self
+            .row_index(id)
+            .and_then(|i| self.rows.get(i))
+            .cloned()
+            .or_else(|| self.player_row.clone().filter(|r| r.id == id))
+        else {
             return;
         };
         let adjust = self.adjustment(&row);
@@ -1060,8 +1268,11 @@ impl Browser {
             self.prepared = None;
             match self.player.play_file(&row.path, row.duration) {
                 Ok(()) => {
+                    if let Some(f) = self.seek_after.take() {
+                        self.player.seek(f);
+                    }
                     self.playing = Some(id);
-                    self.status = format!("{} {}", t(self.lang, "playing"), row.name).into();
+                    self.status = SharedString::default();
                 }
                 Err(e) => {
                     self.playing = None;
@@ -1107,8 +1318,11 @@ impl Browser {
                         this.prepared = Some(Prepared { id, path: out });
                         match this.player.play_buffer(&audio) {
                             Ok(()) => {
+                                if let Some(f) = this.seek_after.take() {
+                                    this.player.seek(f);
+                                }
                                 this.playing = Some(id);
-                                this.status = format!("{} {}", t(lang, "playing"), row.name).into();
+                                this.status = SharedString::default();
                             }
                             Err(e) => {
                                 this.status =
@@ -1205,7 +1419,7 @@ impl Browser {
     /// A sample's vector, from the index or among those still waiting to go
     /// in.
     fn vector_of(&self, id: i64) -> Option<Vec<f32>> {
-        self.index.get(id).map(<[f32]>::to_vec).or_else(|| {
+        self.index.vector(id).or_else(|| {
             self.vector_backlog
                 .iter()
                 .rev()
@@ -1240,7 +1454,7 @@ impl Browser {
     }
 
     fn show_similar(&mut self, id: i64, name: String, vector: Vec<f32>, cx: &mut Context<Self>) {
-        if self.index.get(id).is_none() {
+        if !self.index.contains(id) {
             self.vector_backlog.push((id, vector));
         }
         self.mode = Mode::Similar { id, name };
@@ -1261,6 +1475,14 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.volume_drag {
+            if event.pressed_button == Some(MouseButton::Left) {
+                self.volume_at(event.position, cx);
+            } else {
+                self.volume_drag = false;
+            }
+            return;
+        }
         if event.pressed_button == Some(MouseButton::Left) && self.handle_moved(window, cx) {
             return;
         }
@@ -1353,22 +1575,73 @@ impl Browser {
         }
     }
 
-    pub fn wave_up(&mut self, cx: &mut Context<Self>) {
-        self.handle_press = false;
-        if self.selecting.take().is_some() {
-            // A click without a drag clears the section.
-            if self.selection.is_some_and(|(a, b)| b - a < 0.01) {
-                self.selection = None;
-            }
-            if let Some(id) = self.selected {
-                self.play(id, cx);
-            }
+    /// A press on the volume slider sets the volume there and follows the
+    /// mouse until it is let go.
+    pub fn volume_pressed(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
+        self.volume_drag = true;
+        self.volume_at(p, cx);
+    }
+
+    fn volume_at(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(b) = self.volume_bounds.get() else {
+            return;
+        };
+        let w = f32::from(b.size.width);
+        if w > 0.0 {
+            let f = (f32::from(p.x - b.origin.x) / w).clamp(0.0, 1.0);
+            self.set_volume(f, cx);
         }
+    }
+
+    /// The speaker icon turns the sound off, and back on at the old level.
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        let v = self.player.volume();
+        if v > 0.0 {
+            self.volume_before_mute = v;
+            self.set_volume(0.0, cx);
+        } else {
+            let back = if self.volume_before_mute > 0.0 {
+                self.volume_before_mute
+            } else {
+                0.8
+            };
+            self.set_volume(back, cx);
+        }
+    }
+
+    pub fn wave_up(&mut self, cx: &mut Context<Self>) {
+        self.volume_drag = false;
+        self.handle_press = false;
+        let Some(start) = self.selecting.take() else {
+            return;
+        };
+        let Some(id) = self.selected else {
+            return;
+        };
+        // A click without a drag jumps there; a drag picks a section.
+        if self.selection.is_none_or(|(a, b)| b - a < 0.01) {
+            self.selection = None;
+            // A section playing is its own short sound; the whole one
+            // starts again instead.
+            if self.playing == Some(id)
+                && self.prepared.is_none()
+                && self.player.is_playing()
+                && self.player.seek(start)
+            {
+                cx.notify();
+                return;
+            }
+            self.seek_after = Some(start);
+        }
+        self.play(id, cx);
     }
 
     // ---- labels, collections, settings -------------------------------------
 
     fn refresh_row(&mut self, id: i64) {
+        if self.player_row.as_ref().is_some_and(|r| r.id == id) {
+            self.player_row = self.lib.row(id).ok().flatten();
+        }
         if let (Some(fresh), Some(slot)) = (
             self.lib.row(id).ok().flatten(),
             self.row_index(id).and_then(|i| self.rows.get_mut(i)),
@@ -1538,6 +1811,7 @@ impl Browser {
 
     pub fn set_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
         self.lang = lang;
+        menus::set(cx, lang, self.theme);
         let _ = self.lib.set_setting("lang", lang.code());
         let placeholder = t(
             lang,
@@ -1623,7 +1897,7 @@ impl Browser {
 
     // ---- keyboard -----------------------------------------------------------
 
-    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub(crate) fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.rows.is_empty() {
             return;
         }
@@ -1681,8 +1955,11 @@ impl Browser {
     }
 
     pub(crate) fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
-        if self.sort_menu {
+        if self.sort_menu || self.filter_menu.is_some() || self.row_menu.is_some() {
             self.sort_menu = false;
+            self.filter_menu = None;
+            self.row_menu = None;
+            self.correcting = None;
         } else if self.settings.is_some() {
             self.settings = None;
         } else if self.correcting.is_some() {
@@ -1770,6 +2047,38 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("s", FindSimilar, not_typing),
         KeyBinding::new("escape", Escape, not_typing),
     ]);
+    // Cmd on a Mac, Ctrl elsewhere.
+    macro_rules! m {
+        ($key:literal) => {
+            if cfg!(target_os = "macos") {
+                concat!("cmd-", $key)
+            } else {
+                concat!("ctrl-", $key)
+            }
+        };
+    }
+    cx.bind_keys([
+        KeyBinding::new(m!(","), OpenSettings, None),
+        KeyBinding::new(m!("q"), Quit, None),
+        KeyBinding::new(m!("o"), AddFolder, None),
+        KeyBinding::new(m!("n"), NewCollection, None),
+        KeyBinding::new(m!("r"), RevealSample, None),
+        KeyBinding::new(m!("1"), ShowSounds, None),
+        KeyBinding::new(m!("2"), ShowPacks, None),
+        KeyBinding::new(m!("3"), ShowFavorites, None),
+        KeyBinding::new(m!("up"), VolumeUp, list),
+        KeyBinding::new(m!("down"), VolumeDown, list),
+    ]);
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("alt-cmd-h", HideOthers, None),
+        ]);
+    }
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     let search = KeyBinding::load(
         "secondary-f",
         Box::new(FocusSearch),

@@ -87,9 +87,18 @@ fn environment() -> Result<Environment> {
     Ok(e)
 }
 
+/// Loads a model to run on the CPU, kept small in memory: no prepacked copy
+/// of the weights and no memory arena. With both, the audio model took about
+/// 1 GB; without them it takes about 400 MB, at the same speed for the one
+/// or two clips it hears at a time.
 fn load_session(model: &Path) -> Result<Session> {
     let env = environment()?;
-    let mut builder = Session::builder(&env).map_err(|e| anyhow!("{e}"))?;
+    let mut builder = Session::builder(&env)
+        .map_err(|e| anyhow!("{e}"))?
+        .with_prepacking(false)
+        .map_err(|e| anyhow!("{e}"))?
+        .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
+        .map_err(|e| anyhow!("{e}"))?;
     builder
         .commit_from_file(model)
         .map_err(|e| anyhow!("loading {}: {e}", model.display()))

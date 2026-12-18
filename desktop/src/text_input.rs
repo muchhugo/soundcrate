@@ -598,7 +598,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), rgb(PLACEHOLDER).into())
+            (input.placeholder.clone(), rgb(PLACEHOLDER()).into())
         } else {
             (content.clone(), style.color)
         };
@@ -676,7 +676,7 @@ impl Element for TextElement {
                         point(left + cursor_pos, caret_top),
                         size(cursor_width, caret_height),
                     ),
-                    rgb(ACCENT),
+                    rgb(ACCENT()),
                 )),
             )
         } else {
@@ -689,7 +689,7 @@ impl Element for TextElement {
                             caret_top + caret_height,
                         ),
                     ),
-                    rgba(SELECTION),
+                    rgba(SELECTION()),
                 )),
                 None,
             )
@@ -779,7 +779,7 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .text_color(rgb(TEXT))
+            .text_color(rgb(TEXT()))
             .text_size(px(FONT_SIZE))
             .line_height(px(ROW_HEIGHT))
             .child(TextElement { input: cx.entity() })
