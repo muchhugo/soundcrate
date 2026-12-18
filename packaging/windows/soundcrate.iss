@@ -69,9 +69,9 @@ es.StartMenuShortcut=Añadir Soundcrate al menú Inicio
 en.DesktopShortcut=Create a desktop shortcut
 ptbr.DesktopShortcut=Criar atalho na área de trabalho
 es.DesktopShortcut=Crear un acceso directo en el escritorio
-en.RemoveData=Also remove your Soundcrate library (labels, favorites, collections) and the downloaded AI model? Your sample files are not touched.
-ptbr.RemoveData=Apagar também a sua biblioteca do Soundcrate (rótulos, favoritos, coleções) e o modelo de IA baixado? Os seus arquivos de samples não são mexidos.
-es.RemoveData=¿Borrar también tu biblioteca de Soundcrate (etiquetas, favoritos, colecciones) y el modelo de IA descargado? Tus archivos de samples no se tocan.
+en.RemoveData=Also delete everything in your Soundcrate data folder (%APPDATA%\Soundcrate), including labels, favorites, collections, pack covers and the downloaded AI model? Files outside this folder are not removed.
+ptbr.RemoveData=Apagar também todo o conteúdo da pasta de dados do Soundcrate (%APPDATA%\Soundcrate), incluindo rótulos, favoritos, coleções, capas dos packs e o modelo de IA baixado? Arquivos fora dessa pasta não serão apagados.
+es.RemoveData=¿Borrar también todo el contenido de la carpeta de datos de Soundcrate (%APPDATA%\Soundcrate), incluidas las etiquetas, los favoritos, las colecciones, las portadas de los packs y el modelo de IA descargado? No se borrarán archivos fuera de esta carpeta.
 
 [Tasks]
 Name: "startmenuicon"; Description: "{cm:StartMenuShortcut}"; GroupDescription: "{cm:ShortcutsGroup}"
@@ -93,9 +93,8 @@ Name: "{autodesktop}\Soundcrate"; Filename: "{app}\Soundcrate.exe"; Tasks: deskt
 Filename: "{app}\Soundcrate.exe"; Description: "{cm:LaunchProgram,Soundcrate}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
-{ The library and the AI model (about 780 MB) live in the user's AppData\Roaming\Soundcrate.
-  They go only when the user says so. Sample files are never touched. }
-function IsPlainPath(const Path: String; IsDirectory: Boolean): Boolean;
+{ Only the default per-user data directory may be removed, and only by opt-in. }
+function IsPlainDirectory(const Path: String): Boolean;
 var
   Entry: TFindRec;
 begin
@@ -104,44 +103,27 @@ begin
   begin
     try
       Result := ((Entry.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) = 0) and
-        (((Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) = IsDirectory);
+        ((Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0);
     finally
       FindClose(Entry);
     end;
   end;
 end;
 
-procedure RemoveSoundcrateFile(const Path: String);
-begin
-  if IsPlainPath(Path, False) then
-    DeleteFile(Path);
-end;
-
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  DataDir, ModelDir: String;
+  DataDir: String;
 begin
   if (CurUninstallStep <> usPostUninstall) or UninstallSilent then
     Exit;
   DataDir := ExpandConstant('{userappdata}\Soundcrate');
-  if not IsPlainPath(DataDir, True) then
+  if not IsPlainDirectory(DataDir) then
     Exit;
   if MsgBox(CustomMessage('RemoveData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
     Exit;
-  { Only delete known app data; unrelated files can share these folders. }
-  if not IsPlainPath(DataDir, True) then
+  if not IsPlainDirectory(DataDir) then
     Exit;
-  RemoveSoundcrateFile(DataDir + '\library.db');
-  RemoveSoundcrateFile(DataDir + '\library.db-wal');
-  RemoveSoundcrateFile(DataDir + '\library.db-shm');
-  RemoveSoundcrateFile(DataDir + '\library.db-journal');
-  ModelDir := DataDir + '\models';
-  if IsPlainPath(ModelDir, True) then
-  begin
-    RemoveSoundcrateFile(ModelDir + '\clap_audio.onnx');
-    RemoveSoundcrateFile(ModelDir + '\clap_text.onnx');
-    RemoveSoundcrateFile(ModelDir + '\tokenizer.json');
-    RemoveDir(ModelDir);
-  end;
-  RemoveDir(DataDir);
+  { Inno Setup removes directory reparse points without descending into them. }
+  if not DelTree(DataDir, True, True, True) then
+    Log('Could not completely remove the Soundcrate data folder: ' + DataDir);
 end;

@@ -89,8 +89,10 @@ parecidos, busca por frase e sugestão de rótulos. Depois adicione suas pastas
 de samples e deixe analisar. Dá pra usar enquanto isso.
 
 Pra tirar, arraste o Soundcrate de Aplicativos pro Lixo no Mac, ou desinstale
-em **Configurações › Aplicativos** no Windows, que pergunta se apaga também a
-sua biblioteca e o modelo. Os seus arquivos de samples nunca são mexidos.
+em **Configurações › Aplicativos** no Windows. O desinstalador do Windows pergunta
+se deve apagar toda a pasta de dados padrão `%APPDATA%\Soundcrate`, incluindo
+biblioteca, modelo baixado e cache das capas dos packs. Arquivos fora dessa pasta
+não são apagados. A desinstalação silenciosa mantém os dados.
 
 Compilando do código ou baixando do CI, o app não baixa o modelo. Descompacte o
 `Soundcrate-models` de uma execução verde do CI (ou os arquivos do modelo de

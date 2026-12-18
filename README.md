@@ -93,8 +93,10 @@ except similar sounds, phrase search and label suggestions. Then add your
 sample folders and let it analyse. It works while you browse.
 
 To remove it, drag Soundcrate from Applications to the Trash on a Mac, or
-uninstall it from **Settings › Apps** on Windows, which asks whether to delete
-your library and the model too. Your sample files are never touched.
+uninstall it from **Settings › Apps** on Windows. The Windows uninstaller asks
+whether to delete the entire default `%APPDATA%\Soundcrate` data folder,
+including your library, downloaded model and cached pack covers. Files outside
+that folder are not removed. Silent uninstall keeps the data.
 
 Builds from source or from CI don't download the model. Unzip the
 `Soundcrate-models` artifact from a green CI run (or the model files from a
