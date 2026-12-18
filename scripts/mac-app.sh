@@ -10,7 +10,8 @@ rustup target add "$target" >/dev/null
 cargo build --release --locked -p soundcrate-desktop --target "$target"
 app="$out/Soundcrate.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp assets/icons/soundcrate.icns "$app/Contents/Resources/soundcrate.icns"
 cp "target/$target/release/soundcrate-desktop" "$app/Contents/MacOS/soundcrate-desktop"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -21,6 +22,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>Soundcrate</string>
   <key>CFBundleIdentifier</key><string>io.github.muchhugo.Soundcrate</string>
   <key>CFBundleExecutable</key><string>soundcrate-desktop</string>
+  <key>CFBundleIconFile</key><string>soundcrate</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
   <key>CFBundleVersion</key><string>1</string>

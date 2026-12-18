@@ -1,4 +1,10 @@
-# Soundcrate
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/soundcrate-logo-dark.svg">
+    <img src="assets/brand/soundcrate-logo.svg" alt="Soundcrate" width="440">
+  </picture>
+</p>
+
 
 A sample browser for the sounds already on your computer, in the spirit of
 Splice: point it at your sample folders and it sorts them by type (kick, snare,
@@ -36,8 +42,9 @@ on click and lets you drag them straight into your DAW.
 ## Status
 
 Version 0.1.0, the first complete build for testing, is on the
-[Releases](https://github.com/muchhugo/soundcrate/releases) page. The CI
-workflow also builds the app for macOS and Windows on every change. What still needs a real computer to confirm is listed in
+[Releases](https://github.com/muchhugo/soundcrate/releases) page, for macOS on
+Apple silicon (M1 or newer) and 64-bit Windows. The CI workflow also builds the
+app on every change. What still needs a real computer to confirm is listed in
 [docs/testing.md](docs/testing.md). The phase 0 results that chose the stack
 are in [docs/phase0.md](docs/phase0.md).
 
@@ -75,6 +82,9 @@ the audio graph, so the app only decodes, resamples and pads.
 - `desktop/`: the GPUI app.
 - `models/`: Python scripts that export the model and check the Rust output
   against it. They are only for development; the app does not need Python.
+- `assets/`: the icon and logo. `assets/brand/` has the drawings as SVG and
+  `assets/icons/` the app icons built from them by `scripts/make-icons.py`.
+- `scripts/mac-app.sh`: packs the macOS app.
 
 ## Building
 
@@ -95,4 +105,5 @@ are in [docs/engineering](docs/engineering/DEVELOPMENT-STANDARDS.md).
 
 ## License
 
-MIT. GPUI is Apache-2.0; the CLAP weights are Apache-2.0.
+MIT. GPUI is Apache-2.0; the CLAP weights are Apache-2.0. The logo's lettering
+is drawn from Unbounded, under the SIL Open Font License 1.1.

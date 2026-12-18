@@ -1,11 +1,21 @@
 //! How the browser looks: sidebar, search and filters, the list, the detail
 //! panel with the waveform, the status line and the settings.
 
+use std::sync::{Arc, LazyLock};
+
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, Div, ElementId, ExternalPaths, FontWeight,
-    MouseButton, MouseDownEvent, Render, SharedString, Stateful, Window, canvas, div, fill, point,
-    prelude::*, px, rgb, rgba, size, uniform_list,
+    AnyElement, Bounds, ClickEvent, Context, Div, ElementId, ExternalPaths, FontWeight, Image,
+    ImageFormat, MouseButton, MouseDownEvent, Render, SharedString, Stateful, Window, canvas, div,
+    fill, img, point, prelude::*, px, rgb, rgba, size, uniform_list,
 };
+
+/// The app icon, small, for the top bar.
+static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../../assets/icons/soundcrate-64.png").to_vec(),
+    ))
+});
 
 use soundcrate_core::db::{Row, Sort, Source};
 use soundcrate_core::tags::Kind;
@@ -160,8 +170,12 @@ impl Browser {
                 div()
                     .w(px(218.0))
                     .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(TEXT))
+                    .child(img(LOGO.clone()).size(px(22.0)).flex_none())
                     .child("Soundcrate"),
             )
             .child(

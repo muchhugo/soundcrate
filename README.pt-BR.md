@@ -1,4 +1,10 @@
-# Soundcrate
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/soundcrate-logo-dark.svg">
+    <img src="assets/brand/soundcrate-logo.svg" alt="Soundcrate" width="440">
+  </picture>
+</p>
+
 
 Um navegador dos samples que já estão no seu computador, no estilo do Splice:
 você aponta as pastas de samples e ele organiza por tipo (kick, caixa, loop,
@@ -36,9 +42,11 @@ arrastar direto pra DAW.
 ## Situação
 
 Versão 0.1.0, a primeira completa pra testar, está na página de
-[Releases](https://github.com/muchhugo/soundcrate/releases). O CI também gera
-o app pro Mac e pro Windows a cada mudança. O que ainda precisa de um computador de verdade pra confirmar está
-em [docs/testing.md](docs/testing.md) (em inglês).
+[Releases](https://github.com/muchhugo/soundcrate/releases), pra Mac com chip
+Apple (M1 ou mais novo) e Windows 64 bits. O CI também gera o app a cada
+mudança. O que ainda precisa de um computador de verdade pra confirmar está
+em [docs/testing.md](docs/testing.md) (em inglês). Os resultados da fase 0,
+que escolheram as ferramentas, estão em [docs/phase0.md](docs/phase0.md).
 
 ## Como testar
 
@@ -56,6 +64,38 @@ Compilando do código ou baixando do CI, o app não baixa o modelo. Descompacte 
 `Soundcrate-models` de uma execução verde do CI (ou os arquivos do modelo de
 uma release) e escolha essa pasta em **Ajustes**.
 
+## Modelo
+
+[`laion/larger_clap_music`](https://huggingface.co/laion/larger_clap_music),
+um modelo CLAP treinado com música, sob a licença Apache-2.0. As partes de
+áudio e de texto viram arquivos ONNX pelos scripts `models/export_clap.py` e
+`models/export_clap_text.py`. O espectrograma fica dentro do modelo de áudio,
+então o app só decodifica, reamostra e completa o tamanho.
+
+## Organização
+
+- `core/`: o motor em Rust: lê os áudios, analisa (BPM, tom, volume), lê os
+  nomes, guarda a biblioteca em SQLite com busca, varre as pastas, roda o CLAP
+  pelo ONNX Runtime, acha sons parecidos, sugere rótulos e muda tom e BPM.
+  `soundcrate` é a linha de comando dele pra testes.
+- `desktop/`: o app em GPUI.
+- `models/`: scripts em Python que exportam o modelo e conferem o resultado
+  do Rust. São só pra desenvolvimento; o app não precisa de Python.
+- `assets/`: o ícone e o logo. `assets/brand/` tem os desenhos em SVG e
+  `assets/icons/` os ícones do app, gerados por `scripts/make-icons.py`.
+- `scripts/mac-app.sh`: empacota o app do Mac.
+
+## Compilar
+
+```sh
+cargo test -p soundcrate_core                    # motor
+cargo run -p soundcrate-desktop -- ~/Samples     # app, já adicionando uma pasta
+```
+
+No Linux o app precisa dos pacotes de desenvolvimento do X11, Wayland, Vulkan,
+fontconfig e ALSA (veja `.github/workflows/ci.yml`). Use `SOUNDCRATE_DATA`
+pra deixar uma biblioteca de teste separada da sua.
+
 ## Contribuir
 
 Veja o [CONTRIBUTING.pt-BR.md](CONTRIBUTING.pt-BR.md) para compilar, testar e
@@ -65,4 +105,5 @@ um problema de segurança. As regras do projeto estão em
 
 ## Licença
 
-MIT. O GPUI é Apache-2.0 e os pesos do CLAP são Apache-2.0.
+MIT. O GPUI é Apache-2.0 e os pesos do CLAP são Apache-2.0. As letras do logo
+são desenhadas a partir da fonte Unbounded, sob a SIL Open Font License 1.1.

@@ -5688,6 +5688,7 @@ dependencies = [
  "anyhow",
  "dirs",
  "drag",
+ "embed-resource",
  "futures",
  "gpui",
  "gpui_platform",

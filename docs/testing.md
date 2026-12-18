@@ -35,5 +35,8 @@ computer with a real sample library and a DAW.
 - **External drives**: unplugging and plugging back a drive with samples.
 - **The int8 model**: a smaller model file, used only if its vectors stay
   within 0.98 of the full one. Not shipped yet.
+- **App icon**: the crate shows in the Dock and Finder on macOS and in the
+  taskbar, title bar and Explorer on Windows. The Windows build embeds it in
+  the .exe; the Mac app gets it from `Soundcrate.app/Contents/Resources`.
 - **Mac permissions**: macOS asks before an app reads Desktop, Documents or
   Downloads. Allow it when it asks.
