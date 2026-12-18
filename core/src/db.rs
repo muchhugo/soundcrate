@@ -350,7 +350,7 @@ impl Library {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let p = path.to_string_lossy();
+        let p = path.to_str().context("sample folder path is not UTF-8")?;
         self.conn.execute(
             "INSERT INTO roots (path, name) VALUES (?1, ?2) ON CONFLICT(path) DO NOTHING",
             params![p, name],
@@ -362,12 +362,14 @@ impl Library {
 
     /// Forgets a folder and everything Soundcrate knew about its samples.
     /// Nothing on disk is touched.
-    pub fn remove_root(&self, id: i64) -> Result<()> {
-        self.conn.execute(
+    pub fn remove_root(&mut self, id: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "DELETE FROM search WHERE rowid IN (SELECT id FROM files WHERE root_id = ?1)",
             [id],
         )?;
-        self.conn.execute("DELETE FROM roots WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM roots WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -454,7 +456,7 @@ impl Library {
         for f in new {
             let old: Option<i64> = tx
                 .query_row(
-                    "SELECT id FROM files WHERE missing = 1 AND fingerprint = ?1 AND size = ?2 LIMIT 1",
+                    "SELECT id FROM files WHERE missing = 1 AND fingerprint = ?1 AND fingerprint <> '' AND size = ?2 LIMIT 1",
                     params![f.fingerprint, f.size],
                     |r| r.get(0),
                 )
@@ -567,7 +569,7 @@ impl Library {
                 )?;
                 let old: Option<i64> = tx
                     .query_row(
-                        "SELECT id FROM files WHERE missing = 1 AND fingerprint = ?1 AND size = ?2 LIMIT 1",
+                        "SELECT id FROM files WHERE missing = 1 AND fingerprint = ?1 AND fingerprint <> '' AND size = ?2 LIMIT 1",
                         params![fp, size],
                         |r| r.get(0),
                     )
@@ -585,16 +587,19 @@ impl Library {
 
     /// Deletes samples that have been hidden since their files vanished, in
     /// folders that are online. Their tags and favorites go with them.
-    pub fn purge_missing(&self) -> Result<usize> {
-        self.conn.execute(
+    pub fn purge_missing(&mut self) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "DELETE FROM search WHERE rowid IN (SELECT f.id FROM files f JOIN roots r ON r.id = f.root_id
              WHERE f.missing = 1 AND r.online = 1)",
             [],
         )?;
-        Ok(self.conn.execute(
+        let deleted = tx.execute(
             "DELETE FROM files WHERE missing = 1 AND root_id IN (SELECT id FROM roots WHERE online = 1)",
             [],
-        )?)
+        )?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     // ---- reading ----------------------------------------------------------
@@ -1180,7 +1185,7 @@ impl Library {
     pub fn exact_duplicates(&self) -> Result<Vec<Vec<i64>>> {
         let mut st = self.conn.prepare(
             "SELECT group_concat(f.id) FROM files f JOIN roots r ON r.id = f.root_id
-             WHERE f.missing = 0 AND r.online = 1
+             WHERE f.missing = 0 AND r.online = 1 AND f.fingerprint <> ''
              GROUP BY f.size, f.fingerprint HAVING count(*) > 1 ORDER BY count(*) DESC",
         )?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
