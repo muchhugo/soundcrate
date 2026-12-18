@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rubato::{FftFixedIn, Resampler};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
@@ -13,6 +13,12 @@ use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+
+// Keep background work bounded even when a file is opened without a duration limit.
+const MAX_DECODED_SAMPLES: usize = 64 * 1024 * 1024;
+const MAX_PACKET_SAMPLES: usize = 8 * 1024 * 1024;
+const MAX_PACKETS_WITHOUT_FRAMES: usize = 4096;
+const MAX_SAMPLE_RATE: u32 = 768_000;
 
 /// A decoded sound, mixed down to one channel.
 #[derive(Debug, Clone)]
@@ -40,7 +46,7 @@ pub struct PlanarAudio {
 /// being read entirely when only its start is needed.
 pub fn decode_mono(path: &Path, max_secs: Option<f64>) -> Result<MonoAudio> {
     let mut samples: Vec<f32> = Vec::new();
-    let (sample_rate, channels) = decode_with(path, max_secs, |inter, channels| {
+    let (sample_rate, channels) = decode_with(path, max_secs, false, |inter, channels| {
         if channels <= 1 {
             samples.extend_from_slice(inter);
         } else {
@@ -65,7 +71,7 @@ pub fn decode_mono(path: &Path, max_secs: Option<f64>) -> Result<MonoAudio> {
 /// Decodes the whole file, one buffer per channel, all the same length.
 pub fn decode_planar(path: &Path) -> Result<PlanarAudio> {
     let mut planar: Vec<Vec<f32>> = Vec::new();
-    let (sample_rate, _) = decode_with(path, None, |inter, channels| {
+    let (sample_rate, _) = decode_with(path, None, true, |inter, channels| {
         let channels = channels.max(1);
         if planar.len() < channels {
             let len = planar.first().map_or(0, Vec::len);
@@ -98,6 +104,7 @@ fn frame_limit(max_secs: Option<f64>, sample_rate: u32) -> Option<usize> {
 fn decode_with(
     path: &Path,
     max_secs: Option<f64>,
+    keep_channels: bool,
     mut sink: impl FnMut(&[f32], usize),
 ) -> Result<(u32, usize)> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -125,6 +132,14 @@ fn decode_with(
         .codec_params
         .sample_rate
         .ok_or_else(|| anyhow!("unknown sample rate in {}", path.display()))?;
+    ensure!(
+        (1..=MAX_SAMPLE_RATE).contains(&sample_rate),
+        "unsupported sample rate"
+    );
+    ensure!(
+        max_secs.is_none_or(|s| s.is_finite() && s >= 0.0),
+        "invalid decode duration"
+    );
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .with_context(|| format!("no decoder for {}", path.display()))?;
@@ -132,6 +147,8 @@ fn decode_with(
     let limit = frame_limit(max_secs, sample_rate);
     let mut channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(0);
     let mut frames = 0usize;
+    let mut buffered_channels = 1;
+    let mut without_frames = 0;
     let mut buf: Option<SampleBuffer<f32>> = None;
 
     loop {
@@ -144,6 +161,11 @@ fn decode_with(
             Err(SymError::ResetRequired) => break,
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
+        without_frames += 1;
+        ensure!(
+            without_frames <= MAX_PACKETS_WITHOUT_FRAMES,
+            "audio did not yield samples"
+        );
         if packet.track_id() != track_id {
             continue;
         }
@@ -155,32 +177,62 @@ fn decode_with(
         };
         let spec = *decoded.spec();
         channels = spec.channels.count();
-        let needed = decoded.capacity();
+        ensure!(
+            channels > 0 && spec.rate == sample_rate,
+            "unsupported audio format change"
+        );
+        let needed = decoded
+            .capacity()
+            .checked_mul(channels)
+            .filter(|&n| n <= MAX_PACKET_SAMPLES)
+            .ok_or_else(|| anyhow!("decoded audio packet is too large"))?;
         let sb = match &mut buf {
             Some(b) if b.capacity() >= needed => b,
-            _ => buf.insert(SampleBuffer::<f32>::new(needed as u64, spec)),
+            _ => buf.insert(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)),
         };
         sb.copy_interleaved_ref(decoded);
         let inter = sb.samples();
-        frames += inter.len() / channels.max(1);
-        sink(inter, channels);
+        if inter.is_empty() {
+            continue;
+        }
+        without_frames = 0;
+        let available = inter.len() / channels;
+        let accepted = limit.map_or(available, |l| available.min(l - frames));
+        let total = frames + accepted;
+        if keep_channels {
+            buffered_channels = buffered_channels.max(channels);
+        }
+        ensure!(
+            total <= MAX_DECODED_SAMPLES / buffered_channels,
+            "decoded audio exceeds the memory limit"
+        );
+        frames = total;
+        sink(&inter[..accepted * channels], channels);
     }
-    if channels == 0 {
-        bail!("no channels in {}", path.display());
+    if channels == 0 || (frames == 0 && limit != Some(0)) {
+        bail!("no audio samples in {}", path.display());
     }
     Ok((sample_rate, channels))
 }
 
 /// Converts mono samples to another rate (band-limited FFT resampler).
 pub fn resample(samples: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
+    ensure!(
+        (1..=MAX_SAMPLE_RATE).contains(&from) && (1..=MAX_SAMPLE_RATE).contains(&to),
+        "unsupported resampling rate"
+    );
     if from == to || samples.is_empty() {
         return Ok(samples.to_vec());
     }
     const CHUNK: usize = 1024;
+    let expected = (samples.len() as f64 * f64::from(to) / f64::from(from)).round() as usize;
+    ensure!(
+        expected <= MAX_DECODED_SAMPLES,
+        "resampled audio exceeds the memory limit"
+    );
     let mut rs = FftFixedIn::<f32>::new(from as usize, to as usize, CHUNK, 2, 1)
         .context("creating resampler")?;
     let delay = rs.output_delay();
-    let expected = (samples.len() as f64 * f64::from(to) / f64::from(from)).round() as usize;
     let mut out = Vec::with_capacity(expected + delay + CHUNK);
     let mut pos = 0;
     while pos + CHUNK <= samples.len() {
@@ -264,6 +316,11 @@ mod tests {
     }
 
     #[test]
+    fn resample_rejects_an_invalid_rate() {
+        assert!(resample(&[0.5], 0, 48_000).is_err());
+    }
+
+    #[test]
     fn planar_keeps_channels_apart() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("st.wav");
@@ -286,6 +343,7 @@ mod tests {
         write_wav(&p, 48000, 1, &frames);
         let a = decode_mono(&p, Some(1.0)).unwrap();
         assert_eq!(a.samples.len(), 48000);
+        assert_eq!(decode_mono(&p, Some(0.123)).unwrap().samples.len(), 5904);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
