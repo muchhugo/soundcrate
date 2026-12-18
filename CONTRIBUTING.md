@@ -8,6 +8,11 @@ to build it and how to send a change.
 Soundcrate is at 0.1.0, the first complete build for testing. Expect things
 to move.
 
+The CI workflow builds the app on macOS, Windows and Linux on every change.
+What still needs a real computer to confirm is listed in
+[docs/testing.md](docs/testing.md). The phase 0 results that chose the stack
+are in [docs/phase0.md](docs/phase0.md).
+
 ## Issues
 
 - **Bugs:** open an issue with the [bug template](https://github.com/muchhugo/soundcrate/issues/new?template=bug.md). Tell us what you did, what you expected and what happened, with your system and its version. If it's about dragging into a DAW, say which DAW and version.

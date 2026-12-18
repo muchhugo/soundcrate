@@ -8,6 +8,11 @@ compilar e como enviar uma mudança.
 O Soundcrate está na 0.1.0, a primeira versão completa pra testar. Muita coisa
 ainda vai mudar.
 
+O CI gera o app no Mac, no Windows e no Linux a cada mudança. O que ainda
+precisa de um computador de verdade pra confirmar está em
+[docs/testing.md](docs/testing.md) (em inglês). Os resultados da fase 0, que
+escolheram as ferramentas, estão em [docs/phase0.md](docs/phase0.md).
+
 ## Issues
 
 - **Problema:** abra uma issue com o [modelo de problema](https://github.com/muchhugo/soundcrate/issues/new?template=bug.md). Conte o que você fez, o que esperava e o que aconteceu, com o sistema e a versão dele. Se for sobre arrastar para uma DAW, diga qual DAW e a versão.

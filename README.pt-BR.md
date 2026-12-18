@@ -39,19 +39,13 @@ arrastar direto pra DAW.
   internet uma vez, pra baixar o modelo de IA, e confere cada arquivo.
 - **Idiomas**: português, inglês e espanhol.
 
-## Situação
+## Baixar
 
-Versão 0.1.0, a primeira completa pra testar, está na página de
-[Releases](https://github.com/muchhugo/soundcrate/releases), pra Mac com chip
-Apple (M1 ou mais novo) e Windows 64 bits. O CI também gera o app a cada
-mudança. O que ainda precisa de um computador de verdade pra confirmar está
-em [docs/testing.md](docs/testing.md) (em inglês). Os resultados da fase 0,
-que escolheram as ferramentas, estão em [docs/phase0.md](docs/phase0.md).
+O Soundcrate roda no Mac com chip Apple (M1 ou mais novo) e no Windows 64 bits.
+Cada versão sai na página de
+[Releases](https://github.com/muchhugo/soundcrate/releases).
 
-## Como testar
-
-1. Abra [Releases](https://github.com/muchhugo/soundcrate/releases) e baixe
-   o `-mac.zip` (Mac com chip M1 ou mais novo) ou o `-windows.zip`.
+1. Baixe o `-mac.zip` ou o `-windows.zip` da versão mais recente.
 2. Descompacte. No Mac ele ainda não é notarizado, então rode isso uma vez no
    Terminal antes de abrir:
    `xattr -dr com.apple.quarantine Soundcrate.app`

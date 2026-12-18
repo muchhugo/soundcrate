@@ -39,19 +39,13 @@ on click and lets you drag them straight into your DAW.
   online only once, to download the AI model, and checks every file.
 - **Languages**: Portuguese, English and Spanish.
 
-## Status
+## Download
 
-Version 0.1.0, the first complete build for testing, is on the
-[Releases](https://github.com/muchhugo/soundcrate/releases) page, for macOS on
-Apple silicon (M1 or newer) and 64-bit Windows. The CI workflow also builds the
-app on every change. What still needs a real computer to confirm is listed in
-[docs/testing.md](docs/testing.md). The phase 0 results that chose the stack
-are in [docs/phase0.md](docs/phase0.md).
+Soundcrate runs on macOS on Apple silicon (M1 or newer) and 64-bit Windows.
+Each version is published on the
+[Releases](https://github.com/muchhugo/soundcrate/releases) page.
 
-## Trying it
-
-1. Open [Releases](https://github.com/muchhugo/soundcrate/releases) and
-   download the `-mac.zip` (Apple silicon, M1 or newer) or the `-windows.zip`.
+1. Download the `-mac.zip` or the `-windows.zip` from the latest release.
 2. Unzip it. On a Mac, the build is not notarized yet, so run this once in
    Terminal before opening it:
    `xattr -dr com.apple.quarantine Soundcrate.app`
