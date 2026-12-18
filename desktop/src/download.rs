@@ -29,14 +29,21 @@ pub fn source() -> Option<(String, Vec<ModelFile>)> {
 }
 
 fn parse_files(spec: &str) -> Option<Vec<ModelFile>> {
-    let mut out = Vec::new();
+    let mut out: Vec<ModelFile> = Vec::new();
     for part in spec.split(';').map(str::trim).filter(|p| !p.is_empty()) {
         let mut it = part.split(':');
         let (name, sha, size) = (it.next()?, it.next()?, it.next()?);
-        let ok_name =
-            !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != "..";
+        let ok_name = matches!(
+            name,
+            "clap_audio.onnx" | "clap_text.onnx" | "tokenizer.json"
+        );
         let sha = sha.to_ascii_lowercase();
-        if !ok_name || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !ok_name
+            || it.next().is_some()
+            || out.iter().any(|f| f.name == name)
+            || sha.len() != 64
+            || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return None;
         }
         out.push(ModelFile {
@@ -57,7 +64,10 @@ pub fn download(
     mut progress: impl FnMut(u64, u64),
 ) -> anyhow::Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("can't create {}", dir.display()))?;
-    let total: u64 = files.iter().map(|f| f.size).sum();
+    let total = files
+        .iter()
+        .try_fold(0u64, |sum, f| sum.checked_add(f.size))
+        .context("model file sizes are too large")?;
     let mut done = 0u64;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(30)))
@@ -67,19 +77,18 @@ pub fn download(
     let mut last = Instant::now();
     for f in files {
         let dest = dir.join(&f.name);
-        if dest.is_file() && file_sha256(&dest).ok().as_deref() == Some(f.sha256.as_str()) {
+        if matches_file(&dest, f) {
             done += f.size;
             progress(done, total);
             continue;
         }
-        let part = dir.join(format!("{}.part", f.name));
-        let result = (|| -> anyhow::Result<()> {
+        {
             let resp = agent
                 .get(&format!("{url}/{}", f.name))
                 .call()
                 .with_context(|| format!("can't download {}", f.name))?;
             let mut body = resp.into_body().into_with_config().limit(f.size).reader();
-            let mut out = fs::File::create(&part)?;
+            let mut out = tempfile::NamedTempFile::new_in(dir)?;
             let mut hasher = Sha256::new();
             let mut buf = vec![0u8; 1 << 20];
             let mut got = 0u64;
@@ -98,22 +107,23 @@ pub fn download(
                     progress(done + got, total);
                 }
             }
-            out.sync_all()?;
-            drop(out);
+            out.as_file().sync_all()?;
             if got != f.size || hex(&hasher.finalize()) != f.sha256 {
                 bail!("{} didn't arrive as expected", f.name);
             }
-            fs::rename(&part, &dest)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&part);
+            out.persist(&dest)
+                .with_context(|| format!("saving {}", f.name))?;
         }
-        result?;
         done += f.size;
         progress(done, total);
     }
     Ok(())
+}
+
+/// Verifies a release-managed file before ONNX Runtime can load it.
+pub(crate) fn matches_file(path: &Path, expected: &ModelFile) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == expected.size)
+        && file_sha256(path).ok().as_deref() == Some(expected.sha256.as_str())
 }
 
 fn file_sha256(path: &Path) -> std::io::Result<String> {
@@ -158,6 +168,8 @@ mod tests {
         assert!(parse_files(&format!("../x:{SHA}:1")).is_none());
         assert!(parse_files(&format!("a/b:{SHA}:1")).is_none());
         assert!(parse_files("a:1234:1").is_none());
+        assert!(parse_files(&format!("clap_audio.onnx:{SHA}:1:2")).is_none());
+        assert!(parse_files(&format!("clap_audio.onnx:{SHA}:1;clap_audio.onnx:{SHA}:1")).is_none());
         assert!(parse_files("").is_none());
     }
 
@@ -169,6 +181,23 @@ mod tests {
         fs::write(&p, b"").unwrap();
         assert_eq!(file_sha256(&p).unwrap(), SHA);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checks_cached_model_size_and_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clap_audio.onnx");
+        fs::write(&path, b"sample").unwrap();
+        let mut file = ModelFile {
+            name: "clap_audio.onnx".into(),
+            size: 6,
+            sha256: SHA.into(),
+        };
+        assert!(!matches_file(&path, &file));
+        file.sha256 = file_sha256(&path).unwrap();
+        assert!(matches_file(&path, &file));
+        file.size += 1;
+        assert!(!matches_file(&path, &file));
     }
 
     #[test]

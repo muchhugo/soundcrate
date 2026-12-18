@@ -683,10 +683,12 @@ fn ai_thread(
 
 fn load_audio_model(models: &mut Models, ev: &Sender<Event>) {
     let path = models.audio_path();
-    // A release build fills in any model file that is missing from the
-    // default folder; other builds ask for the folder in Settings.
+    // Release builds verify cached files and replace missing or mismatched
+    // files. A folder explicitly selected in Settings remains user-managed.
     if let Some((url, files)) = crate::download::source().filter(|_| models.may_download)
-        && files.iter().any(|f| !models.dir.join(&f.name).is_file())
+        && files
+            .iter()
+            .any(|f| !crate::download::matches_file(&models.dir.join(&f.name), f))
     {
         let _ = ev.send(Event::Model(ModelState::Downloading(0, 0)));
         let result = crate::download::download(&url, &files, &models.dir, |done, total| {
