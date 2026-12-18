@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::covers::is_image;
 use crate::db::{Library, NewFile};
@@ -108,27 +108,31 @@ pub fn scan_root(
         .canonicalize()
         .unwrap_or_else(|_| root.path.clone());
     let mut linked: HashSet<std::path::PathBuf> = HashSet::new();
-    let rel_of = |path: &Path| -> String {
-        path.strip_prefix(&root.path)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/")
-    };
-
     let mut stack = vec![root.path.clone()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        // A partial walk cannot tell a missing sample from an unreadable folder.
+        // Do not reconcile deletions or repack this root if the walk fails.
+        let entries = std::fs::read_dir(&dir)
+            .with_context(|| format!("could not read sample folder {}", dir.display()))?;
+        for entry in entries {
+            let entry =
+                entry.with_context(|| format!("could not read an entry in {}", dir.display()))?;
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with('.') {
-                continue;
-            }
-            let Ok(ft) = entry.file_type() else {
+            // The database stores UTF-8 paths. A lossy name can alias another file.
+            let Some(name) = name.to_str() else {
                 continue;
             };
+            if name.starts_with('.') {
+                continue;
+            }
             let path = entry.path();
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("could not read {}", path.display()));
+                }
+            };
             if ft.is_dir() {
                 stack.push(path);
                 continue;
@@ -145,23 +149,42 @@ pub fn scan_root(
                 }
                 continue;
             }
-            if !is_audio(&path) {
-                if is_image(&path) {
-                    let rel = rel_of(&path);
-                    tree.add_image(rel.rsplit_once('/').map_or("", |(d, _)| d));
-                }
+            if !ft.is_file() && !ft.is_symlink() {
                 continue;
             }
-            let meta = if ft.is_symlink() {
+            if !is_audio(&path) && !is_image(&path) {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&root.path)?
+                .to_str()
+                .context("sample path is not UTF-8")?;
+            #[cfg(windows)]
+            let rel = rel.replace('\\', "/");
+            #[cfg(not(windows))]
+            let rel = rel.to_owned();
+            let metadata = if ft.is_symlink() {
                 std::fs::metadata(&path)
             } else {
                 entry.metadata()
             };
-            let Ok(meta) = meta else {
-                continue;
+            let meta = match metadata {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("could not read {}", path.display()));
+                }
             };
+            if !meta.is_file() {
+                continue;
+            }
+            if !is_audio(&path) {
+                if is_image(&path) {
+                    tree.add_image(rel.rsplit_once('/').map_or("", |(d, _)| d));
+                }
+                continue;
+            }
             found += 1;
-            let rel = rel_of(&path);
             tree.add_audio(rel.rsplit_once('/').map_or("", |(d, _)| d));
             let size = meta.len() as i64;
             let mtime = meta
@@ -370,6 +393,25 @@ mod tests {
         let r = scan_root(&mut lib, root, &mut |_| {}).unwrap();
         assert_eq!(r.found, 1);
         assert_eq!(lib.packs().unwrap()[0].name, "External Pack");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_utf8_filenames_without_aliasing_other_paths() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let name = "Café\\drum.wav";
+        std::fs::write(dir.path().join(name), b"good").unwrap();
+        let unrepresentable = std::ffi::OsStr::from_bytes(b"sample-\xff.wav");
+        std::fs::write(dir.path().join(unrepresentable), b"other").unwrap();
+        let mut lib = Library::in_memory().unwrap();
+        let root = lib.add_root(dir.path()).unwrap();
+        let r = scan_root(&mut lib, root, &mut |_| {}).unwrap();
+        assert_eq!(r.found, 1);
+        let rows = lib.query(&Query::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, dir.path().canonicalize().unwrap().join(name));
     }
 
     #[test]
