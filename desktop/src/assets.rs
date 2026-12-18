@@ -13,7 +13,11 @@ macro_rules! icons {
 }
 
 icons!(
+    "arrow-down",
+    "arrow-up",
     "back",
+    "check",
+    "chevron",
     "clock",
     "close",
     "collection",
@@ -24,6 +28,8 @@ icons!(
     "forward",
     "heart",
     "heart-fill",
+    "info",
+    "minus",
     "note",
     "packs",
     "pause",

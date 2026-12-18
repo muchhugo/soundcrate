@@ -107,7 +107,11 @@ pub enum Sort {
     Bpm,
     Key,
     Duration,
+    /// Loops first, then one shots.
+    Kind,
     Recent,
+    /// A shuffle that stays put while the list reloads; see `Query::shuffle`.
+    Random,
 }
 
 /// What the list shows. Empty fields mean "any".
@@ -129,6 +133,14 @@ pub struct Query {
     pub favorites: bool,
     pub collection: Option<i64>,
     pub sort: Sort,
+    /// Turns the order around: Z to A, fastest first, oldest first.
+    pub desc: bool,
+    /// The seed for [`Sort::Random`], so the same shuffle comes back each
+    /// time the list is read again.
+    pub shuffle: u32,
+    /// With a BPM range, also match samples at half or double that tempo,
+    /// since a 70 BPM loop sits fine in a 140 BPM track.
+    pub bpm_half_double: bool,
     pub limit: Option<usize>,
     /// Only these samples, as when ranking by similarity.
     pub ids: Option<Vec<i64>>,
@@ -629,13 +641,26 @@ impl Library {
             let p = arg(pk.clone().into(), &mut args);
             wh.push(format!("f.pack_dir = {p}"));
         }
-        if let Some(b) = q.bpm_min {
-            let p = arg(f64::from(b).into(), &mut args);
-            wh.push(format!("f.bpm >= {p}"));
-        }
-        if let Some(b) = q.bpm_max {
-            let p = arg(f64::from(b).into(), &mut args);
-            wh.push(format!("f.bpm <= {p}"));
+        if q.bpm_min.is_some() || q.bpm_max.is_some() {
+            let factors: &[f32] = if q.bpm_half_double {
+                &[1.0, 0.5, 2.0]
+            } else {
+                &[1.0]
+            };
+            let mut any = Vec::new();
+            for f in factors {
+                let mut parts = Vec::new();
+                if let Some(b) = q.bpm_min {
+                    let p = arg(f64::from(b * f).into(), &mut args);
+                    parts.push(format!("f.bpm >= {p}"));
+                }
+                if let Some(b) = q.bpm_max {
+                    let p = arg(f64::from(b * f).into(), &mut args);
+                    parts.push(format!("f.bpm <= {p}"));
+                }
+                any.push(format!("({})", parts.join(" AND ")));
+            }
+            wh.push(format!("({})", any.join(" OR ")));
         }
         if let Some((tonic, minor)) = q.key {
             let p1 = arg(i64::from(tonic).into(), &mut args);
@@ -660,18 +685,7 @@ impl Library {
         }
         sql.push_str(" WHERE ");
         sql.push_str(&wh.join(" AND "));
-        sql.push_str(match q.sort {
-            Sort::Folder => {
-                " ORDER BY f.pack COLLATE NOCASE, f.folder COLLATE NOCASE, f.name COLLATE NOCASE"
-            }
-            Sort::Name => " ORDER BY f.name COLLATE NOCASE",
-            Sort::Bpm => " ORDER BY f.bpm IS NULL, f.bpm, f.name COLLATE NOCASE",
-            Sort::Key => {
-                " ORDER BY f.key_tonic IS NULL, f.key_tonic, f.key_minor, f.name COLLATE NOCASE"
-            }
-            Sort::Duration => " ORDER BY a.duration IS NULL, a.duration, f.name COLLATE NOCASE",
-            Sort::Recent => " ORDER BY f.added_at DESC, f.id DESC",
-        });
+        sql.push_str(&order_by(q));
         if let Some(l) = q.limit {
             sql.push_str(&format!(" LIMIT {l}"));
         }
@@ -702,6 +716,7 @@ impl Library {
             "instrument" => "f.instrument",
             "genre" => "f.genre",
             "pack" => "f.pack",
+            "kind" => "f.kind",
             _ => anyhow::bail!("unknown facet {column}"),
         };
         let sql = format!(
@@ -1451,6 +1466,37 @@ fn index_search(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// The ORDER BY for a query. Samples with nothing to sort by go last either
+/// way, and ties fall back to the name.
+fn order_by(q: &Query) -> String {
+    let (dir, back) = if q.desc {
+        ("DESC", "ASC")
+    } else {
+        ("ASC", "DESC")
+    };
+    let name = format!("f.name COLLATE NOCASE {dir}");
+    match q.sort {
+        Sort::Folder => {
+            format!(" ORDER BY f.pack COLLATE NOCASE {dir}, f.folder COLLATE NOCASE {dir}, {name}")
+        }
+        Sort::Name => format!(" ORDER BY {name}"),
+        Sort::Bpm => format!(" ORDER BY f.bpm IS NULL, f.bpm {dir}, {name}"),
+        Sort::Key => {
+            format!(" ORDER BY f.key_tonic IS NULL, f.key_tonic {dir}, f.key_minor {dir}, {name}")
+        }
+        Sort::Duration => format!(" ORDER BY a.duration IS NULL, a.duration {dir}, {name}"),
+        Sort::Kind => format!(" ORDER BY f.kind IS NULL, f.kind {dir}, {name}"),
+        // Newest first unless turned around.
+        Sort::Recent => format!(" ORDER BY f.added_at {back}, f.id {back}"),
+        // A cheap hash of the id, so the order looks random but stays the same
+        // for one seed.
+        Sort::Random => format!(
+            " ORDER BY ((f.id * 2654435761 + {}) % 4294967291)",
+            q.shuffle
+        ),
+    }
+}
+
 /// Turns what the user typed into an FTS5 query: every word must match the
 /// start of some word in the name, folder or tags.
 fn fts_query(text: &str) -> Option<String> {
@@ -1704,6 +1750,65 @@ mod tests {
             (Some("kick"), Some(Source::Ai))
         );
         assert_eq!(lib.waveform(groove).unwrap().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn exact_bpm_also_finds_half_and_double() {
+        let (lib, _) = lib_with(&[
+            ("Pad 70 BPM.wav", "fp1"),
+            ("Groove 140 BPM.wav", "fp2"),
+            ("Keys 100 BPM.wav", "fp3"),
+        ]);
+        let names = |q: Query| -> Vec<String> {
+            lib.query(&Query {
+                sort: Sort::Bpm,
+                ..q
+            })
+            .unwrap()
+            .into_iter()
+            .map(|r| r.name)
+            .collect()
+        };
+        let exact = Query {
+            bpm_min: Some(139.5),
+            bpm_max: Some(140.5),
+            ..Query::default()
+        };
+        assert_eq!(names(exact.clone()), ["Groove 140 BPM"]);
+        assert_eq!(
+            names(Query {
+                bpm_half_double: true,
+                ..exact
+            }),
+            ["Pad 70 BPM", "Groove 140 BPM"]
+        );
+    }
+
+    #[test]
+    fn sorts_both_ways_and_shuffles_the_same_each_time() {
+        let (lib, _) = lib_with(&[
+            ("b.wav", "fp1"),
+            ("a.wav", "fp2"),
+            ("d.wav", "fp3"),
+            ("c.wav", "fp4"),
+        ]);
+        let names = |q: Query| -> Vec<String> {
+            lib.query(&q).unwrap().into_iter().map(|r| r.name).collect()
+        };
+        let up = Query {
+            sort: Sort::Name,
+            ..Query::default()
+        };
+        assert_eq!(names(up.clone()), ["a", "b", "c", "d"]);
+        assert_eq!(names(Query { desc: true, ..up }), ["d", "c", "b", "a"]);
+        let shuffled = Query {
+            sort: Sort::Random,
+            shuffle: 7,
+            ..Query::default()
+        };
+        let first = names(shuffled.clone());
+        assert_eq!(first.len(), 4);
+        assert_eq!(names(shuffled), first);
     }
 
     #[test]

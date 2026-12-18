@@ -31,9 +31,14 @@ on click and lets you drag them straight into your DAW.
   genre from their nearest labelled neighbours, marked as a suggestion with
   how sure it is. Every label can be corrected, and corrections win.
 - **Browse**: a screen laid out like Splice's, with a sidebar, a list of
-  sounds with a short waveform on each row, and a filter panel (type, BPM,
-  key and compatible keys, instrument, genre). Back and forward buttons,
-  favorites, collections, recent and duplicates.
+  sounds with a short waveform on each row, and a filter panel: type with
+  counts, BPM as a range or one exact tempo (optionally with half and double
+  time), key with sharps or flats and compatible keys, instrument and genre.
+  Sort from the menu or by clicking a column, either way round, or shuffle.
+  The header shows exactly how many samples match out of how many, and the
+  sidebar shows how many are analyzed and heard by the AI while that runs.
+  Back and forward buttons, favorites, collections, recent and duplicates,
+  plus a settings page and an About page.
 - **Packs**: Soundcrate works out which folders are packs, also inside a
   folder that holds many packs (a label's folder, Splice's `sounds/packs`,
   a "Drum Kits" folder). Folders such as `Drums`, `Loops` or `140 BPM` stay
@@ -85,7 +90,7 @@ your library and the model too. Your sample files are never touched.
 
 Builds from source or from CI don't download the model. Unzip the
 `Soundcrate-models` artifact from a green CI run (or the model files from a
-release) and choose that folder in **Settings**.
+release) and choose that folder in **Settings › AI model**.
 
 ## Model
 

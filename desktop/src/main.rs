@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -78,6 +79,28 @@ pub enum Place {
     Duplicates,
     Root(i64),
     Collection(i64),
+}
+
+/// A part of the settings page, picked in its left column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    General,
+    Library,
+    Project,
+    Model,
+    Shortcuts,
+    About,
+}
+
+impl Section {
+    pub const ALL: [Section; 6] = [
+        Section::General,
+        Section::Library,
+        Section::Project,
+        Section::Model,
+        Section::Shortcuts,
+        Section::About,
+    ];
 }
 
 /// How the list is ranked.
@@ -139,8 +162,20 @@ pub struct Browser {
     pub(crate) press: Option<(usize, Point<Pixels>)>,
     pub search: Entity<TextInput>,
     pub phrase_mode: bool,
-    pub settings_open: bool,
+    /// The settings page, open at one of its parts.
+    pub settings: Option<Section>,
     pub bpm_input: Entity<TextInput>,
+    /// The sort menu under "Sort by" is open.
+    pub sort_menu: bool,
+    /// The BPM filter takes one tempo instead of a range.
+    pub bpm_exact: bool,
+    pub bpm_exact_input: Entity<TextInput>,
+    pub bpm_from_input: Entity<TextInput>,
+    pub bpm_to_input: Entity<TextInput>,
+    /// Every instrument shows in the filters, not only the common ones.
+    pub all_instruments: bool,
+    /// Loops and one shots in the library, for the type tabs.
+    pub kinds: Vec<(String, i64)>,
     pub collection_input: Option<Entity<TextInput>>,
     pub correcting: Option<&'static str>,
     pub status: SharedString,
@@ -187,6 +222,7 @@ struct Sidebar {
     collections: Vec<Collection>,
     instruments: Vec<(String, i64)>,
     genres: Vec<(String, i64)>,
+    kinds: Vec<(String, i64)>,
     packs: Vec<Pack>,
 }
 
@@ -225,6 +261,40 @@ impl Browser {
         cx.subscribe(&bpm_input, |this: &mut Self, _, ev: &InputEvent, cx| {
             if let InputEvent::Changed(text) | InputEvent::Submitted(text) = ev {
                 this.set_project_bpm(text.trim().replace(',', ".").parse().ok(), cx);
+            }
+        })
+        .detach();
+
+        FLATS.store(
+            lib.setting("flats").ok().flatten().as_deref() == Some("1"),
+            Ordering::Relaxed,
+        );
+        let bpm_exact_input = cx.new(|cx| TextInput::new("140", cx));
+        cx.subscribe(
+            &bpm_exact_input,
+            |this: &mut Self, _, ev: &InputEvent, cx| {
+                if let InputEvent::Changed(text) | InputEvent::Submitted(text) = ev {
+                    this.set_exact_bpm(parse_bpm(text), cx);
+                }
+            },
+        )
+        .detach();
+        let bpm_from_input = cx.new(|cx| TextInput::new(t(lang, "from"), cx));
+        cx.subscribe(
+            &bpm_from_input,
+            |this: &mut Self, _, ev: &InputEvent, cx| {
+                if let InputEvent::Changed(text) | InputEvent::Submitted(text) = ev {
+                    let lo = parse_bpm(text);
+                    this.update_query(cx, |q| q.bpm_min = lo);
+                }
+            },
+        )
+        .detach();
+        let bpm_to_input = cx.new(|cx| TextInput::new(t(lang, "to"), cx));
+        cx.subscribe(&bpm_to_input, |this: &mut Self, _, ev: &InputEvent, cx| {
+            if let InputEvent::Changed(text) | InputEvent::Submitted(text) = ev {
+                let hi = parse_bpm(text);
+                this.update_query(cx, |q| q.bpm_max = hi);
             }
         })
         .detach();
@@ -268,8 +338,15 @@ impl Browser {
             press: None,
             search,
             phrase_mode: false,
-            settings_open: false,
+            settings: None,
             bpm_input,
+            sort_menu: false,
+            bpm_exact: false,
+            bpm_exact_input,
+            bpm_from_input,
+            bpm_to_input,
+            all_instruments: false,
+            kinds: Vec::new(),
             collection_input: None,
             correcting: None,
             status: t(lang, "drag_hint").into(),
@@ -352,11 +429,17 @@ impl Browser {
                 Event::Scanned { root, report } => {
                     self.scanning = None;
                     self.refresh_sidebar();
+                    // The side bar may not have the folder yet; the list of
+                    // folders is short, so read it straight away then.
                     let name = self
                         .roots
                         .iter()
                         .find(|r| r.id == root)
                         .map(|r| r.name.clone())
+                        .or_else(|| {
+                            let roots = self.lib.roots().ok()?;
+                            roots.into_iter().find(|r| r.id == root).map(|r| r.name)
+                        })
                         .unwrap_or_default();
                     if report.offline {
                         self.status = format!("{name}: {}", t(self.lang, "offline")).into();
@@ -437,7 +520,12 @@ impl Browser {
             self.reload_pending = true;
             self.find_covers(cx);
         }
-        let every = Duration::from_secs((self.rows.len() as u64 / 20_000).clamp(3, 12));
+        // A short list is cheap to read: new samples show up almost at once.
+        let every = if self.rows.len() < 2_000 {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_secs((self.rows.len() as u64 / 20_000).clamp(3, 12))
+        };
         if self.reload_pending && self.last_reload.elapsed() > every {
             self.reload(cx);
         }
@@ -471,6 +559,7 @@ impl Browser {
                 collections: lib.collections().unwrap_or_default(),
                 instruments: lib.facet("instrument").unwrap_or_default(),
                 genres: lib.facet("genre").unwrap_or_default(),
+                kinds: lib.facet("kind").unwrap_or_default(),
                 packs: lib.packs().unwrap_or_default(),
             })
         });
@@ -484,6 +573,7 @@ impl Browser {
                     this.collections = s.collections;
                     this.instruments = s.instruments;
                     this.genres = s.genres;
+                    this.kinds = s.kinds;
                     let old = std::mem::replace(&mut this.packs, s.packs);
                     cx.background_spawn(async move { drop(old) }).detach();
                     this.find_covers(cx);
@@ -792,7 +882,7 @@ impl Browser {
 
     fn show_place(&mut self, cx: &mut Context<Self>) {
         self.mode = Mode::Normal;
-        self.settings_open = false;
+        self.settings = None;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.reload(cx);
     }
@@ -850,14 +940,91 @@ impl Browser {
     }
 
     pub fn clear_filters(&mut self, cx: &mut Context<Self>) {
-        let text = std::mem::take(&mut self.query.text);
-        let sort = self.query.sort;
+        let q = std::mem::take(&mut self.query);
         self.query = Query {
-            text,
-            sort,
+            text: q.text,
+            sort: q.sort,
+            desc: q.desc,
+            shuffle: q.shuffle,
             ..Default::default()
         };
+        self.clear_bpm_inputs(cx);
         self.reload(cx);
+    }
+
+    /// Picks the order of the list. Picking the one in use turns it around,
+    /// the way a column header does; a new shuffle each time for random.
+    pub fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        self.sort_menu = false;
+        self.update_query(cx, |q| {
+            if sort == Sort::Random {
+                q.shuffle = q.shuffle.wrapping_add(1_000_003);
+                q.desc = false;
+            } else if q.sort == sort {
+                q.desc = !q.desc;
+            } else {
+                q.desc = false;
+            }
+            q.sort = sort;
+        });
+    }
+
+    pub fn set_desc(&mut self, desc: bool, cx: &mut Context<Self>) {
+        self.sort_menu = false;
+        self.update_query(cx, |q| q.desc = desc);
+    }
+
+    /// One tempo: a sample counts within half a BPM of it.
+    pub fn set_exact_bpm(&mut self, bpm: Option<f32>, cx: &mut Context<Self>) {
+        self.update_query(cx, |q| {
+            q.bpm_min = bpm.map(|b| b - 0.5);
+            q.bpm_max = bpm.map(|b| b + 0.5);
+        });
+    }
+
+    /// The exact BPM one up or down, from what is typed or 120.
+    pub fn step_exact_bpm(&mut self, by: f32, cx: &mut Context<Self>) {
+        let now = parse_bpm(&self.bpm_exact_input.read(cx).text()).unwrap_or(120.0 - by);
+        let next = (now + by).clamp(20.0, 400.0).round();
+        self.bpm_exact_input
+            .update(cx, |i, cx| i.set_text(format!("{next}"), cx));
+        self.set_exact_bpm(Some(next), cx);
+    }
+
+    /// Switches the BPM filter between one tempo and a range, starting clean.
+    pub fn set_bpm_exact(&mut self, exact: bool, cx: &mut Context<Self>) {
+        if self.bpm_exact == exact {
+            return;
+        }
+        self.bpm_exact = exact;
+        self.clear_bpm_inputs(cx);
+        self.update_query(cx, |q| {
+            q.bpm_min = None;
+            q.bpm_max = None;
+        });
+    }
+
+    pub fn clear_bpm_inputs(&mut self, cx: &mut Context<Self>) {
+        for input in [
+            &self.bpm_exact_input,
+            &self.bpm_from_input,
+            &self.bpm_to_input,
+        ] {
+            input.update(cx, |i, cx| i.set_text("", cx));
+        }
+    }
+
+    /// Writes keys with flats (Bb) or sharps (A#).
+    pub fn set_flats(&mut self, flats: bool, cx: &mut Context<Self>) {
+        FLATS.store(flats, Ordering::Relaxed);
+        let _ = self.lib.set_setting("flats", if flats { "1" } else { "0" });
+        cx.notify();
+    }
+
+    pub fn open_settings(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.settings = Some(section);
+        self.sort_menu = false;
+        cx.notify();
     }
 
     pub fn exit_mode(&mut self, cx: &mut Context<Self>) {
@@ -1414,7 +1581,7 @@ impl Browser {
         self.prepared = None;
         if self.match_project && self.project_bpm.is_none() && self.project_key.is_none() {
             // Nothing to match yet: show where the project's BPM and key go.
-            self.settings_open = true;
+            self.settings = Some(Section::Project);
         }
         cx.notify();
     }
@@ -1514,8 +1681,10 @@ impl Browser {
     }
 
     pub(crate) fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open {
-            self.settings_open = false;
+        if self.sort_menu {
+            self.sort_menu = false;
+        } else if self.settings.is_some() {
+            self.settings = None;
         } else if self.correcting.is_some() {
             self.correcting = None;
         } else if !matches!(self.mode, Mode::Normal) {
@@ -1525,21 +1694,37 @@ impl Browser {
     }
 }
 
-const NOTE_NAMES: [&str; 12] = [
+const SHARPS: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
+const FLAT_NAMES: [&str; 12] = [
+    "C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B",
+];
 
-/// "Am", "F#".
+/// Whether keys are written with flats, as the user picked in the filters.
+static FLATS: AtomicBool = AtomicBool::new(false);
+
+pub fn flats() -> bool {
+    FLATS.load(Ordering::Relaxed)
+}
+
+/// "Am", "F#", "Bbm".
 pub fn key_label(tonic: u8, minor: bool) -> String {
-    format!(
-        "{}{}",
-        NOTE_NAMES[tonic as usize % 12],
-        if minor { "m" } else { "" }
-    )
+    format!("{}{}", note_label(tonic), if minor { "m" } else { "" })
 }
 
 pub fn note_label(tonic: u8) -> &'static str {
-    NOTE_NAMES[tonic as usize % 12]
+    let names = if flats() { &FLAT_NAMES } else { &SHARPS };
+    names[tonic as usize % 12]
+}
+
+/// A tempo as typed: "140", "92,5". Anything outside 20 to 400 is no tempo.
+pub fn parse_bpm(text: &str) -> Option<f32> {
+    text.trim()
+        .replace(',', ".")
+        .parse()
+        .ok()
+        .filter(|b| (20.0..=400.0).contains(b))
 }
 
 fn file_label(path: &Path) -> String {

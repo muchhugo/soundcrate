@@ -4,9 +4,9 @@
 use std::sync::{Arc, LazyLock};
 
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, Div, ElementId, ExternalPaths, FontWeight, Image,
-    ImageFormat, MouseButton, MouseDownEvent, Render, SharedString, Stateful, Svg, Window, canvas,
-    div, fill, img, point, prelude::*, px, rgb, rgba, size, svg, uniform_list,
+    AnyElement, Bounds, ClickEvent, Context, Div, ElementId, Entity, ExternalPaths, FontWeight,
+    Image, ImageFormat, MouseButton, MouseDownEvent, Render, SharedString, Stateful, Svg, Window,
+    canvas, deferred, div, fill, img, point, prelude::*, px, rgb, rgba, size, svg, uniform_list,
 };
 
 /// The app icon, small, for the side bar.
@@ -24,8 +24,9 @@ use crate::covers;
 use crate::engine::ModelState;
 use crate::fonts::UI_FONT;
 use crate::i18n::{Lang, label, num, t};
+use crate::text_input::TextInput;
 use crate::theme::*;
-use crate::{Browser, Mode, Place, key_label, note_label};
+use crate::{Browser, Mode, Place, Section, flats, key_label, note_label};
 
 /// Height of a row in the sample list.
 const ROW_H: f32 = 52.0;
@@ -38,15 +39,33 @@ const PAGE_X: f32 = 24.0;
 /// Width of a pack's cover card, with the gap after it.
 const PACK_CARD_W: f32 = 192.0;
 
-/// BPM ranges the filter panel offers.
-const BPMS: [(Option<f32>, Option<f32>, &str); 6] = [
-    (None, None, ""),
-    (Some(60.0), Some(90.0), "60–90"),
-    (Some(90.0), Some(110.0), "90–110"),
-    (Some(110.0), Some(130.0), "110–130"),
-    (Some(130.0), Some(150.0), "130–150"),
-    (Some(150.0), None, "150+"),
+/// BPM ranges the filter panel offers as shortcuts.
+const BPMS: [(f32, f32); 4] = [(60.0, 90.0), (90.0, 110.0), (110.0, 130.0), (130.0, 150.0)];
+
+/// The orders in the sort menu, with their element ids.
+const SORTS: [(Sort, &str); 8] = [
+    (Sort::Folder, "s-folder"),
+    (Sort::Name, "s-name"),
+    (Sort::Bpm, "s-bpm"),
+    (Sort::Key, "s-key"),
+    (Sort::Duration, "s-len"),
+    (Sort::Kind, "s-kind"),
+    (Sort::Recent, "s-new"),
+    (Sort::Random, "s-random"),
 ];
+
+fn sort_name(lang: Lang, sort: Sort) -> &'static str {
+    match sort {
+        Sort::Folder => t(lang, "sort_folder"),
+        Sort::Name => t(lang, "sort_name"),
+        Sort::Bpm => t(lang, "sort_bpm"),
+        Sort::Key => t(lang, "sort_key"),
+        Sort::Duration => t(lang, "sort_duration"),
+        Sort::Kind => t(lang, "sort_kind"),
+        Sort::Recent => t(lang, "sort_recent"),
+        Sort::Random => t(lang, "sort_random"),
+    }
+}
 
 fn icon(name: &'static str, side: f32, color: u32) -> Svg {
     svg()
@@ -156,6 +175,38 @@ fn heading(text: &'static str) -> Div {
         .child(text.to_uppercase())
 }
 
+/// A side bar heading with a small + at its end.
+fn heading_with_add(text: &'static str, id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .group(id)
+        .flex()
+        .items_center()
+        .pl_4()
+        .pr(px(14.0))
+        .pt_5()
+        .pb_1()
+        .cursor_pointer()
+        .child(
+            div()
+                .flex_1()
+                .text_xs()
+                .text_color(rgb(FAINT))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(text.to_uppercase()),
+        )
+        .child(
+            div()
+                .size(px(18.0))
+                .rounded(px(3.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .group_hover(id, |s| s.bg(rgb(BUTTON_HOVER)))
+                .child(icon("plus", 12.0, DIM)),
+        )
+}
+
 fn side_item(
     id: impl Into<ElementId>,
     name: &'static str,
@@ -228,6 +279,35 @@ fn segment(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) ->
         .child(text.into())
 }
 
+/// A tab with a count under its name, for the type filter.
+fn count_tab(id: &'static str, text: &'static str, n: Option<String>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .py(px(5.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .rounded(px(3.0))
+        .text_xs()
+        .cursor_pointer()
+        .when(on, |d| d.bg(rgb(BUTTON_HOVER)).text_color(rgb(TEXT)))
+        .when(!on, |d| {
+            d.text_color(rgb(DIM)).hover(|s| s.text_color(rgb(TEXT)))
+        })
+        .child(div().whitespace_nowrap().child(text))
+        .when_some(n, |d, n| {
+            d.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(px(11.0))
+                    .text_color(rgb(if on { DIM } else { FAINT }))
+                    .child(n),
+            )
+        })
+}
+
 fn segments() -> Div {
     div()
         .flex()
@@ -235,6 +315,61 @@ fn segments() -> Div {
         .p(px(2.0))
         .rounded(px(4.0))
         .bg(rgb(FIELD))
+}
+
+/// A line with a small box that is ticked when `on`, for a yes or no setting.
+fn toggle_row(id: &'static str, text: &'static str, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .pt_1()
+        .text_xs()
+        .cursor_pointer()
+        .text_color(rgb(if on { TEXT } else { DIM }))
+        .hover(|s| s.text_color(rgb(TEXT)))
+        .child(
+            div()
+                .flex_none()
+                .size(px(16.0))
+                .rounded(px(3.0))
+                .border_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(on, |d| {
+                    d.bg(rgb(ACCENT))
+                        .border_color(rgb(ACCENT))
+                        .child(icon("check", 11.0, ON_ACCENT))
+                })
+                .when(!on, |d| d.border_color(rgb(FAINT))),
+        )
+        .child(text)
+}
+
+fn section_name(lang: Lang, s: Section) -> &'static str {
+    match s {
+        Section::General => t(lang, "general"),
+        Section::Library => t(lang, "library"),
+        Section::Project => t(lang, "project"),
+        Section::Model => t(lang, "ai_model"),
+        Section::Shortcuts => t(lang, "shortcuts_title"),
+        Section::About => t(lang, "about"),
+    }
+}
+
+/// A setting's title, a line on what it does, and its controls.
+fn setting_block(title: &'static str, hint: &'static str, body: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+        .when(!hint.is_empty(), |d| {
+            d.child(div().text_xs().text_color(rgb(DIM)).child(hint))
+        })
+        .child(div().pt_1().child(body))
 }
 
 fn panel_title(text: &'static str) -> Div {
@@ -270,6 +405,8 @@ fn duration_text(secs: Option<f32>) -> String {
 
 fn bpm_text(lo: Option<f32>, hi: Option<f32>) -> String {
     match (lo, hi) {
+        // One tempo, as the exact BPM filter sets it.
+        (Some(a), Some(b)) if (b - a - 1.0).abs() < 0.01 => format!("{:.0} BPM", a + 0.5),
         (Some(a), Some(b)) => format!("{a:.0}–{b:.0} BPM"),
         (Some(a), None) => format!("{a:.0}+ BPM"),
         (None, Some(b)) => format!("≤ {b:.0} BPM"),
@@ -382,8 +519,12 @@ impl Browser {
             .child(
                 icon_button("settings", "settings", DIM).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
-                        this.settings_open = !this.settings_open;
-                        cx.notify();
+                        if this.settings.is_some() {
+                            this.settings = None;
+                            cx.notify();
+                        } else {
+                            this.open_settings(Section::General, cx);
+                        }
                     },
                 )),
             )
@@ -392,38 +533,22 @@ impl Browser {
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang;
         let place = &self.place;
-        let in_packs = matches!(place, Place::Packs | Place::Pack { .. });
+        let browsing = self.settings.is_none();
+        let in_packs = browsing && matches!(place, Place::Packs | Place::Pack { .. });
+        let here = |p: Place| browsing && *place == p;
         let mut list = div()
-            .id("sidebar")
-            .w(px(224.0))
-            .flex_none()
-            .h_full()
+            .id("sidebar-list")
+            .flex_1()
             .overflow_y_scroll()
-            .bg(rgb(PANEL))
-            .border_r_1()
-            .border_color(rgb(BORDER))
-            .text_sm()
-            .pb_4()
-            .child(
-                div()
-                    .h(px(56.0))
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .font_weight(FontWeight::BOLD)
-                    .text_base()
-                    .child(img(LOGO.clone()).size(px(24.0)).flex_none())
-                    .child("Soundcrate"),
-            )
-            .child(heading(t(lang, "explore")))
+            .pb_3()
+            .child(heading(t(lang, "library")))
             .child(
                 side_item(
                     "all",
                     "sounds",
                     t(lang, "sounds"),
-                    Some(self.stats.files),
-                    *place == Place::All,
+                    Some(self.total_files()),
+                    here(Place::All),
                 )
                 .on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.set_place(Place::All, cx)),
@@ -441,14 +566,13 @@ impl Browser {
                     cx.listener(|this, _: &ClickEvent, _, cx| this.set_place(Place::Packs, cx)),
                 ),
             )
-            .child(heading(t(lang, "your_library")))
             .child(
                 side_item(
                     "favs",
                     "heart",
                     t(lang, "favorites"),
                     None,
-                    *place == Place::Favorites,
+                    here(Place::Favorites),
                 )
                 .on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.set_place(Place::Favorites, cx)),
@@ -460,7 +584,7 @@ impl Browser {
                     "clock",
                     t(lang, "recent"),
                     None,
-                    *place == Place::Recent,
+                    here(Place::Recent),
                 )
                 .on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.set_place(Place::Recent, cx)),
@@ -472,7 +596,7 @@ impl Browser {
                     "duplicates",
                     t(lang, "duplicates"),
                     None,
-                    *place == Place::Duplicates,
+                    here(Place::Duplicates),
                 )
                 .on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -480,7 +604,11 @@ impl Browser {
                     }),
                 ),
             )
-            .child(heading(t(lang, "collections")));
+            .child(
+                heading_with_add(t(lang, "collections"), "new-coll").on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| this.start_new_collection(window, cx),
+                )),
+            );
         for c in &self.collections {
             let id = c.id;
             list = list.child(
@@ -489,7 +617,7 @@ impl Browser {
                     "collection",
                     c.name.clone(),
                     Some(c.files),
-                    *place == Place::Collection(id),
+                    here(Place::Collection(id)),
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.set_place(Place::Collection(id), cx)
@@ -508,42 +636,214 @@ impl Browser {
                     .border_color(rgb(ACCENT))
                     .child(input.clone()),
             );
-        } else {
+        } else if self.collections.is_empty() {
             list = list.child(
-                side_item("new-coll", "plus", t(lang, "new_collection"), None, false)
-                    .text_color(rgb(DIM))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.start_new_collection(window, cx)
-                    })),
+                div()
+                    .px_4()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgb(FAINT))
+                    .child(t(lang, "no_collections")),
             );
         }
-        list = list.child(heading(t(lang, "folders")));
+        list = list.child(
+            heading_with_add(t(lang, "folders"), "add-folder")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add_folder(cx))),
+        );
         for r in &self.roots {
             let id = r.id;
-            let name = if r.online {
-                r.name.clone()
-            } else {
-                format!("{} ({})", r.name, t(lang, "offline"))
-            };
             list = list.child(
                 side_item(
                     ("root", id as u64),
                     "folder",
-                    name,
+                    r.name.clone(),
                     Some(r.files),
-                    *place == Place::Root(id),
+                    here(Place::Root(id)),
                 )
                 .when(!r.online, |d| d.text_color(rgb(FAINT)))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(if r.online { AI } else { FAINT })),
+                )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.set_place(Place::Root(id), cx)
                 })),
             );
         }
-        list.child(
-            div().px_4().pt_2().child(
-                primary("add-folder", format!("+ {}", t(lang, "add_folder")))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add_folder(cx))),
-            ),
+        let settings = self.settings;
+        div()
+            .w(px(224.0))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(PANEL))
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .text_sm()
+            .child(
+                div()
+                    .h(px(56.0))
+                    .flex_none()
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .font_weight(FontWeight::BOLD)
+                    .text_base()
+                    .child(img(LOGO.clone()).size(px(24.0)).flex_none())
+                    .child("Soundcrate"),
+            )
+            .child(list)
+            .children(self.progress_card(cx))
+            .child(
+                div()
+                    .flex_none()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        side_item(
+                            "open-settings",
+                            "settings",
+                            t(lang, "settings"),
+                            None,
+                            settings.is_some_and(|s| s != Section::About),
+                        )
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| this.open_settings(Section::General, cx),
+                        )),
+                    )
+                    .child(
+                        side_item(
+                            "open-about",
+                            "info",
+                            t(lang, "about"),
+                            None,
+                            settings == Some(Section::About),
+                        )
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| this.open_settings(Section::About, cx),
+                        )),
+                    ),
+            )
+    }
+
+    /// How far the reading, analysis and listening have got, with exact
+    /// counts, while there is work left.
+    fn progress_card(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let lang = self.lang;
+        let s = self.stats;
+        let ai = self.model == ModelState::Ready;
+        let reading = self.scanning.map(|(_, p)| p.found);
+        let download = match self.model {
+            ModelState::Downloading(done, total) => Some(download_text(lang, done, total)),
+            _ => None,
+        };
+        let working = reading.is_some()
+            || download.is_some()
+            || (s.files > 0 && (s.analyzed < s.files || (ai && s.embedded < s.files)));
+        let paused = self.paused();
+        if !working && !paused {
+            return None;
+        }
+        let bar = |title: &'static str, done: i64, total: i64| {
+            let frac = if total > 0 {
+                (done as f32 / total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .text_xs()
+                        .child(div().flex_1().text_color(rgb(DIM)).child(title))
+                        .child(format!("{} / {}", num(lang, done), num(lang, total))),
+                )
+                .child(
+                    div().h(px(4.0)).rounded(px(2.0)).bg(rgb(FIELD)).child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(frac))
+                            .rounded(px(2.0))
+                            .bg(rgb(ACCENT)),
+                    ),
+                )
+        };
+        let reading_name = self
+            .scanning
+            .and_then(|(id, _)| self.roots.iter().find(|r| r.id == id))
+            .map(|r| r.name.clone());
+        Some(
+            div()
+                .flex_none()
+                .mx_2()
+                .mb_2()
+                .p_3()
+                .rounded(px(4.0))
+                .bg(rgb(BG))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .when_some(reading, |d, found| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(match &reading_name {
+                                        Some(n) => format!("{} {n}", t(lang, "reading")),
+                                        None => t(lang, "looking").to_string(),
+                                    }),
+                            )
+                            .child(div().text_color(rgb(DIM)).child(format!(
+                                "{} {}",
+                                num(lang, found as i64),
+                                t(lang, "found")
+                            ))),
+                    )
+                })
+                .child(bar(t(lang, "analyzed"), s.analyzed, s.files))
+                .when_some(download, |d, text| {
+                    d.child(div().text_xs().text_color(rgb(DIM)).child(text))
+                })
+                .when(ai, |d| {
+                    d.child(bar(t(lang, "heard_by_ai"), s.embedded, s.files))
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FAINT))
+                        .child(t(lang, "usable_now")),
+                )
+                .child(
+                    div().flex().child(
+                        button(
+                            "pause",
+                            if paused {
+                                t(lang, "resume")
+                            } else {
+                                t(lang, "pause")
+                            },
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx))),
+                    ),
+                ),
         )
     }
 
@@ -562,41 +862,44 @@ impl Browser {
         .count()
     }
 
-    /// The sort order and the button that shows or hides the filters.
+    /// The sort menu and the button that shows or hides the filters.
     fn list_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang;
-        let sort_label = match self.query.sort {
-            Sort::Folder => t(lang, "sort_folder"),
-            Sort::Name => t(lang, "sort_name"),
-            Sort::Bpm => t(lang, "sort_bpm"),
-            Sort::Key => t(lang, "sort_key"),
-            Sort::Duration => t(lang, "sort_duration"),
-            Sort::Recent => t(lang, "sort_recent"),
-        };
         let n = self.filter_count();
+        let q = &self.query;
+        let sort_button = base_button("sort")
+            .bg(rgb(BUTTON))
+            .text_color(rgb(TEXT))
+            .hover(|s| s.bg(rgb(BUTTON_HOVER)))
+            .when(self.sort_menu, |d| d.bg(rgb(BUTTON_HOVER)))
+            .child(
+                div()
+                    .text_color(rgb(DIM))
+                    .child(format!("{}:", t(lang, "sort_by"))),
+            )
+            .child(sort_name(lang, q.sort))
+            .when(q.sort != Sort::Random, |d| {
+                d.child(icon(
+                    if q.desc { "arrow-down" } else { "arrow-up" },
+                    12.0,
+                    DIM,
+                ))
+            })
+            .child(icon("chevron", 12.0, DIM))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.sort_menu = !this.sort_menu;
+                cx.notify();
+            }));
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap_2()
             .child(
-                icon_text_button(
-                    "sort",
-                    "sort",
-                    format!("{}: {sort_label}", t(lang, "sort")),
-                    false,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    let next = match this.query.sort {
-                        Sort::Folder => Sort::Name,
-                        Sort::Name => Sort::Bpm,
-                        Sort::Bpm => Sort::Key,
-                        Sort::Key => Sort::Duration,
-                        Sort::Duration => Sort::Recent,
-                        Sort::Recent => Sort::Folder,
-                    };
-                    this.update_query(cx, |q| q.sort = next);
-                })),
+                div()
+                    .relative()
+                    .child(sort_button)
+                    .when(self.sort_menu, |d| d.child(self.sort_menu(cx))),
             )
             .child(
                 icon_text_button(
@@ -618,6 +921,73 @@ impl Browser {
                     cx.notify();
                 })),
             )
+    }
+
+    /// The list of orders under the sort button, then which way round.
+    fn sort_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang;
+        let q = &self.query;
+        let item = |id: &'static str, text: String, on: bool| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .h(px(30.0))
+                .rounded(px(3.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(ROW_HOVER)))
+                .child(div().flex_1().child(text))
+                .when(on, |d| d.child(icon("check", 13.0, ACCENT)))
+        };
+        let mut menu = div()
+            .id("sort-menu")
+            .absolute()
+            .top(px(32.0))
+            .right_0()
+            .w(px(200.0))
+            .p_1()
+            .rounded(px(4.0))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .shadow_md()
+            .occlude()
+            .text_sm()
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.sort_menu = false;
+                cx.notify();
+            }));
+        for (sort, id) in SORTS {
+            menu = menu.child(
+                item(id, sort_name(lang, sort).to_string(), q.sort == sort).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        if this.query.sort == sort && sort != Sort::Random {
+                            this.sort_menu = false;
+                            cx.notify();
+                        } else {
+                            this.set_sort(sort, cx)
+                        }
+                    },
+                )),
+            );
+        }
+        if q.sort != Sort::Random {
+            menu = menu
+                .child(div().my_1().h(px(1.0)).bg(rgb(BORDER)))
+                .child(
+                    item("sort-asc", format!("↑  {}", t(lang, "ascending")), !q.desc).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.set_desc(false, cx)),
+                    ),
+                )
+                .child(
+                    item("sort-desc", format!("↓  {}", t(lang, "descending")), q.desc).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.set_desc(true, cx)),
+                    ),
+                );
+        }
+        deferred(menu).with_priority(1)
     }
 
     fn filters_shown(&self) -> bool {
@@ -655,6 +1025,50 @@ impl Browser {
         }
     }
 
+    /// "4.812 de 120.500 samples" when filters or a search narrow the list,
+    /// or the exact count when they don't.
+    fn shown_of_total(&self) -> String {
+        let lang = self.lang;
+        let shown = self.rows.len() as i64;
+        let total = match &self.place {
+            Place::All => Some(self.total_files()),
+            Place::Root(id) => self.roots.iter().find(|r| r.id == *id).map(|r| r.files),
+            Place::Pack { .. } => self.open_pack_info().map(|p| p.files),
+            Place::Collection(id) => self
+                .collections
+                .iter()
+                .find(|c| c.id == *id)
+                .map(|c| c.files),
+            _ => None,
+        };
+        let narrowed = self.filter_count() > 0
+            || !self.query.text.trim().is_empty()
+            || !matches!(self.mode, Mode::Normal);
+        match total {
+            Some(total) if narrowed && total > shown => format!(
+                "{} {} {} {}",
+                num(lang, shown),
+                t(lang, "of"),
+                num(lang, total),
+                t(lang, if total == 1 { "sample" } else { "samples" }).to_lowercase()
+            ),
+            Some(total) => format!(
+                "{} {}",
+                num(lang, total.max(shown)),
+                t(
+                    lang,
+                    if total.max(shown) == 1 {
+                        "sample"
+                    } else {
+                        "samples"
+                    }
+                )
+                .to_lowercase()
+            ),
+            None => count(lang, shown, "sample", "samples"),
+        }
+    }
+
     fn page_header(&self, packs_page: bool, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.lang;
         if let Place::Pack { root, dir } = &self.place {
@@ -663,7 +1077,7 @@ impl Browser {
         let subtitle = if packs_page {
             count(lang, self.packs.len() as i64, "pack", "packs")
         } else {
-            count(lang, self.rows.len() as i64, "sample", "samples")
+            self.shown_of_total()
         };
         div()
             .flex()
@@ -701,12 +1115,7 @@ impl Browser {
     fn pack_header(&self, root: i64, pack_dir: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang;
         let pack = self.open_pack_info();
-        let mut facts = vec![count(
-            lang,
-            pack.map_or(self.rows.len() as i64, |p| p.files),
-            "sample",
-            "samples",
-        )];
+        let mut facts = vec![self.shown_of_total()];
         if let Some(p) = pack {
             if p.loops > 0 {
                 facts.push(count(lang, p.loops, "loop", "loops"));
@@ -809,7 +1218,11 @@ impl Browser {
             tags.push(("f-genre", label(lang, g), |q| q.genre = None));
         }
         if q.bpm_min.is_some() || q.bpm_max.is_some() {
-            tags.push(("f-bpm", bpm_text(q.bpm_min, q.bpm_max), |q| {
+            let mut text = bpm_text(q.bpm_min, q.bpm_max);
+            if q.bpm_half_double {
+                text.push_str(" ×½ ×2");
+            }
+            tags.push(("f-bpm", text, |q| {
                 q.bpm_min = None;
                 q.bpm_max = None;
             }));
@@ -833,9 +1246,14 @@ impl Browser {
             .px(px(PAGE_X))
             .pb_3();
         for (id, text, clear) in tags {
-            row = row.child(filter_tag(id, text).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| this.update_query(cx, clear)),
-            ));
+            row = row.child(filter_tag(id, text).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    if id == "f-bpm" {
+                        this.clear_bpm_inputs(cx);
+                    }
+                    this.update_query(cx, clear)
+                },
+            )));
         }
         Some(
             row.child(
@@ -857,43 +1275,122 @@ impl Browser {
         let q = &self.query;
         let kind = q.kind;
 
+        let kind_count = |k: Option<Kind>| -> Option<i64> {
+            if self.kinds.is_empty() {
+                return None;
+            }
+            Some(match k {
+                None => self.total_files(),
+                Some(k) => self
+                    .kinds
+                    .iter()
+                    .find(|(name, _)| name == k.as_str())
+                    .map_or(0, |(_, n)| *n),
+            })
+        };
+        let n = |k: Option<Kind>| kind_count(k).map(|c| num(lang, c));
         let types = segments()
-            .child(segment("k-all", t(lang, "all"), kind.is_none()).on_click(
-                cx.listener(|this, _: &ClickEvent, _, cx| this.update_query(cx, |q| q.kind = None)),
-            ))
             .child(
-                segment("k-loop", t(lang, "loops"), kind == Some(Kind::Loop)).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.update_query(cx, |q| q.kind = Some(Kind::Loop))
-                    }),
-                ),
+                count_tab("k-all", t(lang, "all"), n(None), kind.is_none()).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| this.update_query(cx, |q| q.kind = None),
+                )),
             )
             .child(
-                segment("k-os", t(lang, "one_shots"), kind == Some(Kind::OneShot)).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.update_query(cx, |q| q.kind = Some(Kind::OneShot))
-                    }),
-                ),
+                count_tab(
+                    "k-loop",
+                    t(lang, "loops"),
+                    n(Some(Kind::Loop)),
+                    kind == Some(Kind::Loop),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.update_query(cx, |q| q.kind = Some(Kind::Loop))
+                })),
+            )
+            .child(
+                count_tab(
+                    "k-os",
+                    t(lang, "one_shots"),
+                    n(Some(Kind::OneShot)),
+                    kind == Some(Kind::OneShot),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.update_query(cx, |q| q.kind = Some(Kind::OneShot))
+                })),
             );
 
-        let mut bpm = div().flex().flex_wrap().gap_1();
-        for (i, (lo, hi, text)) in BPMS.iter().enumerate() {
-            let on = q.bpm_min == *lo && q.bpm_max == *hi;
-            let (lo, hi) = (*lo, *hi);
-            let text = if text.is_empty() {
-                t(lang, "bpm_any")
-            } else {
-                text
-            };
-            bpm = bpm.child(chip(("bpm", i), text, on).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
-                    this.update_query(cx, |q| {
-                        q.bpm_min = lo;
-                        q.bpm_max = hi;
-                    })
-                },
-            )));
+        let exact = self.bpm_exact;
+        let field = |input: &Entity<TextInput>| {
+            div()
+                .flex_1()
+                .h(px(30.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded(px(4.0))
+                .bg(rgb(FIELD))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(input.clone())
+        };
+        let mut bpm = div().flex().flex_col().gap_2().child(
+            segments()
+                .child(segment("bpm-range", t(lang, "range"), !exact).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.set_bpm_exact(false, cx)),
+                ))
+                .child(segment("bpm-exact", t(lang, "exact"), exact).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.set_bpm_exact(true, cx)),
+                )),
+        );
+        if exact {
+            bpm = bpm.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(icon_button("bpm-down", "minus", DIM).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.step_exact_bpm(-1.0, cx)),
+                    ))
+                    .child(field(&self.bpm_exact_input))
+                    .child(icon_button("bpm-up", "plus", DIM).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.step_exact_bpm(1.0, cx)),
+                    )),
+            );
+        } else {
+            let mut presets = div().flex().flex_wrap().gap_1();
+            for (i, (lo, hi)) in BPMS.iter().copied().enumerate() {
+                let on = q.bpm_min == Some(lo) && q.bpm_max == Some(hi);
+                presets = presets.child(chip(("bpm", i), format!("{lo:.0}–{hi:.0}"), on).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.bpm_from_input
+                            .update(cx, |i, cx| i.set_text(format!("{lo}"), cx));
+                        this.bpm_to_input
+                            .update(cx, |i, cx| i.set_text(format!("{hi}"), cx));
+                        this.update_query(cx, |q| {
+                            q.bpm_min = Some(lo);
+                            q.bpm_max = Some(hi);
+                        })
+                    }),
+                ));
+            }
+            bpm = bpm
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(field(&self.bpm_from_input))
+                        .child(div().text_xs().text_color(rgb(FAINT)).child("–"))
+                        .child(field(&self.bpm_to_input)),
+                )
+                .child(presets);
         }
+        bpm = bpm.child(
+            toggle_row("bpm-half", t(lang, "half_double"), q.bpm_half_double).on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.update_query(cx, |q| q.bpm_half_double = !q.bpm_half_double)
+                }),
+            ),
+        );
 
         // Black keys over white keys, like a keyboard.
         let note = |n: u8, cx: &mut Context<Self>| {
@@ -951,20 +1448,59 @@ impl Browser {
                 .child(segment("key-minor", t(lang, "minor"), minor).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.set_key_minor(true, cx)),
                 ));
+        let flat = flats();
+        let notation = segments()
+            .w(px(76.0))
+            .child(
+                segment("n-sharp", "#", !flat)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_flats(false, cx))),
+            )
+            .child(
+                segment("n-flat", "b", flat)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_flats(true, cx))),
+            );
 
+        const FEW: usize = 12;
+        let all_inst = self.all_instruments;
+        let shown_inst = if all_inst { 60 } else { FEW };
         let mut instruments = div().flex().flex_wrap().gap_1();
-        for (i, (inst, count)) in self.instruments.iter().take(30).enumerate() {
+        for (i, (inst, count)) in self.instruments.iter().take(shown_inst).enumerate() {
             let on = q.instrument.as_deref() == Some(inst.as_str());
             let value = inst.clone();
             instruments = instruments.child(
-                chip(("inst", i), format!("{} {count}", label(lang, inst)), on).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let v = value.clone();
-                        this.update_query(cx, |q| {
-                            q.instrument = (q.instrument.as_deref() != Some(&v)).then_some(v)
-                        })
-                    }),
-                ),
+                chip(
+                    ("inst", i),
+                    format!("{} {}", label(lang, inst), num(lang, *count)),
+                    on,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let v = value.clone();
+                    this.update_query(cx, |q| {
+                        q.instrument = (q.instrument.as_deref() != Some(&v)).then_some(v)
+                    })
+                })),
+            );
+        }
+        let hidden = self.instruments.len().min(60).saturating_sub(FEW);
+        if hidden > 0 {
+            instruments = instruments.child(
+                div()
+                    .id("inst-more")
+                    .px_2()
+                    .py(px(3.0))
+                    .text_xs()
+                    .text_color(rgb(ACCENT))
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .child(if all_inst {
+                        t(lang, "show_less").to_string()
+                    } else {
+                        format!("{} {hidden}", t(lang, "show_more"))
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.all_instruments = !this.all_instruments;
+                        cx.notify();
+                    })),
             );
         }
         let mut genres = div().flex().flex_wrap().gap_1();
@@ -972,14 +1508,17 @@ impl Browser {
             let on = q.genre.as_deref() == Some(g.as_str());
             let value = g.clone();
             genres = genres.child(
-                chip(("genre", i), format!("{} {count}", label(lang, g)), on).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let v = value.clone();
-                        this.update_query(cx, |q| {
-                            q.genre = (q.genre.as_deref() != Some(&v)).then_some(v)
-                        })
-                    }),
-                ),
+                chip(
+                    ("genre", i),
+                    format!("{} {}", label(lang, g), num(lang, *count)),
+                    on,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let v = value.clone();
+                    this.update_query(cx, |q| {
+                        q.genre = (q.genre.as_deref() != Some(&v)).then_some(v)
+                    })
+                })),
             );
         }
         let any = self.filter_count() > 0;
@@ -1041,17 +1580,22 @@ impl Browser {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(panel_title(t(lang, "key")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .child(div().flex_1().child(panel_title(t(lang, "key"))))
+                            .child(notation),
+                    )
                     .child(sharps)
                     .child(naturals)
                     .child(div().pt_1().child(modes))
-                    .child(div().pt_1().flex().child(
-                        chip("key-compat", t(lang, "compatible"), q.compatible_keys).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(
+                        toggle_row("key-compat", t(lang, "compatible"), q.compatible_keys)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.update_query(cx, |q| q.compatible_keys = !q.compatible_keys)
-                            }),
-                        ),
-                    )),
+                            })),
+                    ),
             )
             .when(!self.instruments.is_empty(), |d| {
                 d.child(
@@ -1094,38 +1638,71 @@ impl Browser {
         )
     }
 
-    fn list_header(&self) -> impl IntoElement {
+    /// The column names over the list. The ones that can order the list do
+    /// so when clicked, and show an arrow while they do.
+    fn list_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang;
         let ranked = !self.scores.is_empty();
+        let q = &self.query;
+        let column = |id: &'static str, text: &'static str, sort: Sort, w: Option<f32>| {
+            let on = !ranked && q.sort == sort;
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_1()
+                .h_full()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(|s| s.text_color(rgb(TEXT)))
+                .map(|d| match w {
+                    Some(w) => d.flex_none().w(px(w)),
+                    None => d.flex_1(),
+                })
+                .when(on, |d| d.text_color(rgb(TEXT)))
+                .child(text)
+                .when(on, |d| {
+                    d.child(icon(
+                        if q.desc { "arrow-down" } else { "arrow-up" },
+                        11.0,
+                        ACCENT,
+                    ))
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_sort(sort, cx)))
+        };
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap_3()
             .px(px(PAGE_X))
-            .h(px(28.0))
+            .h(px(30.0))
             .text_xs()
             .text_color(rgb(FAINT))
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(div().flex_none().w(px(40.0)))
-            .child(div().flex_1().child(t(lang, "col_name")))
+            .child(column("h-name", t(lang, "col_name"), Sort::Name, None))
             .when(ranked, |d| {
                 d.child(div().flex_none().w(px(40.0)).child("%"))
             })
             .when(!self.narrow, |d| {
                 d.child(div().flex_none().w(px(MINI_WAVE_W)))
             })
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(52.0))
-                    .whitespace_nowrap()
-                    .child(t(lang, "col_len")),
-            )
-            .child(div().flex_none().w(px(40.0)).child(t(lang, "key")))
-            .child(div().flex_none().w(px(40.0)).child("BPM"))
-            .child(div().flex_none().w(px(64.0)).child(t(lang, "col_type")))
+            .child(column(
+                "h-len",
+                t(lang, "col_len"),
+                Sort::Duration,
+                Some(52.0),
+            ))
+            .child(column("h-key", t(lang, "key"), Sort::Key, Some(40.0)))
+            .child(column("h-bpm", "BPM", Sort::Bpm, Some(40.0)))
+            .child(column(
+                "h-kind",
+                t(lang, "col_type"),
+                Sort::Kind,
+                Some(64.0),
+            ))
             .child(div().flex_none().w(px(64.0)))
     }
 
@@ -1470,6 +2047,28 @@ impl Browser {
             .into_any_element()
     }
 
+    /// Samples in the library, from whichever count came in last: the
+    /// counts, the folders in the side bar, or the list itself.
+    fn total_files(&self) -> i64 {
+        let roots: i64 = self
+            .roots
+            .iter()
+            .filter(|r| r.online)
+            .map(|r| r.files)
+            .sum();
+        self.stats.files.max(roots)
+    }
+
+    /// The library has samples that the list hasn't read yet, with nothing
+    /// that would hide them.
+    fn waiting_for_rows(&self) -> bool {
+        self.total_files() > 0
+            && self.place == Place::All
+            && self.filter_count() == 0
+            && self.query.text.trim().is_empty()
+            && matches!(self.mode, Mode::Normal)
+    }
+
     fn empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang;
         let body = if self.roots.is_empty() {
@@ -1503,13 +2102,13 @@ impl Browser {
                         .child(t(lang, "drop_hint")),
                 )
         } else {
-            div()
-                .text_color(rgb(DIM))
-                .child(if self.loaded && self.scanning.is_none() {
+            div().text_color(rgb(DIM)).child(
+                if self.loaded && self.scanning.is_none() && !self.waiting_for_rows() {
                     t(lang, "no_results")
                 } else {
                     "…"
-                })
+                },
+            )
         };
         div()
             .flex_1()
@@ -1876,51 +2475,13 @@ impl Browser {
         chips
     }
 
-    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.lang;
-        let s = self.stats;
-        let paused = self.paused();
-        let mut progress = Vec::new();
-        if let Some((_, p)) = self.scanning {
-            progress.push(format!(
-                "{} · {} {}…",
-                t(lang, "looking"),
-                num(lang, p.found as i64),
-                t(lang, "found")
-            ));
-        }
-        if let ModelState::Downloading(done, total) = self.model {
-            progress.push(download_text(lang, done, total));
-        }
-        if s.files > 0 {
-            if s.analyzed < s.files {
-                progress.push(format!(
-                    "{} {} / {}",
-                    t(lang, "analyzing"),
-                    num(lang, s.analyzed),
-                    num(lang, s.files)
-                ));
-            }
-            if self.model == ModelState::Ready && s.embedded < s.files {
-                progress.push(format!(
-                    "{} {} / {}",
-                    t(lang, "listening"),
-                    num(lang, s.embedded),
-                    num(lang, s.files)
-                ));
-            }
-            if progress.is_empty() {
-                progress.push(t(lang, "all_done").into());
-            }
-        }
-        let working = s.files > 0
-            && (s.analyzed < s.files || (self.model == ModelState::Ready && s.embedded < s.files));
+    fn status_bar(&self) -> impl IntoElement {
         div()
             .flex()
+            .flex_none()
             .items_center()
-            .gap_3()
             .px_3()
-            .py_1()
+            .h(px(24.0))
             .bg(rgb(PANEL))
             .border_t_1()
             .border_color(rgb(BORDER))
@@ -1934,50 +2495,295 @@ impl Browser {
                     .text_ellipsis()
                     .child(self.status.clone()),
             )
-            .child(div().child(if paused {
-                format!("{} ({})", progress.join(" · "), t(lang, "paused"))
-            } else {
-                progress.join(" · ")
-            }))
-            .when(working || paused, |d| {
-                d.child(
-                    button(
-                        "pause",
-                        if paused {
-                            t(lang, "resume")
-                        } else {
-                            t(lang, "pause")
-                        },
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx))),
-                )
-            })
     }
 
-    fn settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The settings page: its parts on the left, the chosen part on the right.
+    fn settings_page(&self, section: Section, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang;
-        let section = |title: &'static str| {
-            div()
-                .pt_3()
-                .pb_1()
-                .text_xs()
-                .text_color(rgb(FAINT))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title.to_uppercase())
+        let mut nav = div()
+            .w(px(200.0))
+            .flex_none()
+            .h_full()
+            .pt_4()
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        for s in Section::ALL {
+            nav = nav.child(
+                div()
+                    .id(("section", s as usize))
+                    .mx_2()
+                    .px_3()
+                    .h(px(30.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .when(s == section, |d| {
+                        d.bg(rgba(ACCENT_SOFT)).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(s != section, |d| {
+                        d.text_color(rgb(DIM))
+                            .hover(|h| h.bg(rgb(ROW_HOVER)).text_color(rgb(TEXT)))
+                    })
+                    .child(section_name(lang, s))
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.open_settings(s, cx)),
+                    ),
+            );
+        }
+        let body = match section {
+            Section::General => self.settings_general(cx).into_any_element(),
+            Section::Library => self.settings_library(cx).into_any_element(),
+            Section::Project => self.settings_project(cx).into_any_element(),
+            Section::Model => self.settings_model(cx).into_any_element(),
+            Section::Shortcuts => self.settings_shortcuts().into_any_element(),
+            Section::About => self.about().into_any_element(),
         };
-        let mut langs = div().flex().gap_1();
+        div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .h(px(56.0))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        icon_button("settings-back", "back", TEXT).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.settings = None;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
+                        if section == Section::About {
+                            t(lang, "about")
+                        } else {
+                            t(lang, "settings")
+                        },
+                    )),
+            )
+            .child(
+                div().flex_1().flex().overflow_hidden().child(nav).child(
+                    div()
+                        .id("settings-body")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .px_8()
+                        .py_6()
+                        .child(div().max_w(px(680.0)).flex().flex_col().gap_6().child(body)),
+                ),
+            )
+    }
+
+    fn settings_general(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang;
+        let mut langs = segments().w(px(320.0));
         for l in Lang::ALL {
             langs = langs.child(
-                chip(("lang", l as usize), l.native_name(), l == lang)
+                segment(("lang", l as usize), l.native_name(), l == lang)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_lang(l, cx))),
             );
         }
+        let flat = flats();
+        let notation = segments()
+            .w(px(320.0))
+            .child(
+                segment("set-sharp", t(lang, "sharps"), !flat)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_flats(false, cx))),
+            )
+            .child(
+                segment("set-flat", t(lang, "flats"), flat)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_flats(true, cx))),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(setting_block(
+                t(lang, "language"),
+                t(lang, "language_hint"),
+                langs,
+            ))
+            .child(setting_block(
+                t(lang, "key_names"),
+                t(lang, "key_names_hint"),
+                notation,
+            ))
+    }
+
+    fn settings_library(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang;
+        let cell = |w: Option<f32>| {
+            let d = div().whitespace_nowrap().overflow_hidden().text_ellipsis();
+            match w {
+                Some(w) => d.flex_none().w(px(w)),
+                None => d.flex_1(),
+            }
+        };
+        let mut table = div()
+            .flex()
+            .flex_col()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .h(px(30.0))
+                    .text_xs()
+                    .text_color(rgb(FAINT))
+                    .bg(rgb(PANEL))
+                    .child(cell(None).child(t(lang, "col_path")))
+                    .child(cell(Some(80.0)).child(t(lang, "col_samples")))
+                    .child(cell(Some(100.0)).child(t(lang, "col_state")))
+                    .child(cell(Some(60.0))),
+            );
+        for r in &self.roots {
+            let rid = r.id;
+            table = table.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .h(px(40.0))
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .child(
+                        cell(None).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(div().text_sm().child(r.name.clone()))
+                                .child(
+                                    div()
+                                        .text_color(rgb(FAINT))
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(r.path.display().to_string()),
+                                ),
+                        ),
+                    )
+                    .child(cell(Some(80.0)).child(num(lang, r.files)))
+                    .child(
+                        cell(Some(100.0))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(rgb(if r.online { AI } else { FAINT })),
+                            )
+                            .child(if r.online {
+                                t(lang, "connected")
+                            } else {
+                                t(lang, "disconnected")
+                            }),
+                    )
+                    .child(
+                        cell(Some(60.0)).child(
+                            div()
+                                .id(("rm-root", rid as u64))
+                                .text_color(rgb(DIM))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(rgb(TEXT)).underline())
+                                .child(t(lang, "remove"))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.remove_root(rid, cx)
+                                })),
+                        ),
+                    ),
+            );
+        }
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                primary("add-folder-2", format!("+ {}", t(lang, "add_folder")))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add_folder(cx))),
+            )
+            .child(
+                button("rescan", t(lang, "rescan_all")).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        if let Some(e) = &this.engine {
+                            e.scan_all();
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                button("purge", t(lang, "clean_missing"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.purge_missing(cx))),
+            );
+        let mut colls = div().flex().flex_col();
+        for c in &self.collections {
+            let cid = c.id;
+            colls = colls.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .h(px(34.0))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(icon("collection", 14.0, DIM))
+                    .child(div().flex_1().child(c.name.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(FAINT))
+                            .child(count(lang, c.files, "sample", "samples")),
+                    )
+                    .child(icon_button(("rm-coll", cid as u64), "close", DIM).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.delete_collection(cid, cx)
+                        }),
+                    )),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(setting_block(
+                t(lang, "folders"),
+                t(lang, "library_hint"),
+                div().flex().flex_col().gap_3().child(table).child(actions),
+            ))
+            .when(!self.collections.is_empty(), |d| {
+                d.child(setting_block(t(lang, "collections"), "", colls))
+            })
+    }
+
+    fn settings_project(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang;
         let mut keys = div().flex().flex_wrap().gap_1().child(
             chip("pk-none", t(lang, "none"), self.project_key.is_none()).on_click(
                 cx.listener(|this, _: &ClickEvent, _, cx| this.set_project_key(None, cx)),
             ),
         );
-        let minor = self.project_key.is_none_or(|k| k.1);
         for n in 0..12u8 {
             let on = self.project_key.is_some_and(|k| k.0 == n);
             keys = keys.child(
@@ -1989,208 +2795,254 @@ impl Browser {
                 )),
             );
         }
-        keys = keys.child(
-            chip(
-                "pk-mode",
-                if minor {
-                    t(lang, "minor")
-                } else {
-                    t(lang, "major")
-                },
-                false,
+        let minor = self.project_key.is_none_or(|k| k.1);
+        let modes = segments()
+            .w(px(200.0))
+            .child(
+                segment("pk-major", t(lang, "major"), !minor).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        if let Some((n, _)) = this.project_key {
+                            this.set_project_key(Some((n, false)), cx)
+                        }
+                    },
+                )),
             )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                if let Some((n, m)) = this.project_key {
-                    this.set_project_key(Some((n, !m)), cx)
-                }
-            })),
-        );
-        let model_text = match &self.model {
-            ModelState::Missing => t(lang, "models_missing").to_string(),
-            ModelState::Downloading(done, total) => download_text(lang, *done, *total),
-            ModelState::DownloadFailed(e) => format!("{}: {e}", t(lang, "models_download_failed")),
-            ModelState::Loading => t(lang, "models_loading").to_string(),
-            ModelState::Ready => t(lang, "models_ready").to_string(),
-            ModelState::Failed(e) => format!("{}: {e}", t(lang, "models_failed")),
-        };
-        let panel =
-            div()
-                .id("settings-panel")
-                .w(px(560.0))
-                .max_h(px(620.0))
-                .overflow_y_scroll()
-                .p_4()
-                .rounded_lg()
-                .bg(rgb(PANEL))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(t(lang, "settings")),
-                        )
-                        .child(
-                            button("settings-close", t(lang, "close")).on_click(cx.listener(
-                                |this, _: &ClickEvent, _, cx| {
-                                    this.settings_open = false;
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                )
-                .child(section(t(lang, "language")))
-                .child(langs)
-                .child(section(t(lang, "project")))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .child(
-                            div()
-                                .w(px(110.0))
-                                .text_color(rgb(DIM))
-                                .child(t(lang, "project_bpm")),
-                        )
-                        .child(
-                            div()
-                                .w(px(80.0))
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(FIELD))
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .child(self.bpm_input.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .pt_1()
-                        .text_xs()
-                        .text_color(rgb(DIM))
-                        .child(t(lang, "project_key")),
-                )
-                .child(keys)
-                .child(div().flex().pt_2().child(
-                    chip("match-2", t(lang, "match_project"), self.match_project).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_match_project(cx)),
-                    ),
-                ))
-                .child(section(t(lang, "models")))
-                .child(div().text_xs().child(model_text))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(FAINT))
-                        .child(self.models_dir().display().to_string()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .pt_1()
-                        .child(button("choose-models", t(lang, "choose_models")).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.choose_models(cx)),
-                        ))
-                        .when(matches!(self.model, ModelState::DownloadFailed(_)), |d| {
-                            d.child(button("retry-model", t(lang, "models_retry")).on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    if let Some(e) = &this.engine {
-                                        e.reload_model();
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                        }),
-                )
-                .child(section(t(lang, "folders")))
-                .children(self.roots.iter().map(|r| {
-                    let rid = r.id;
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(r.path.display().to_string()),
-                        )
-                        .child(
-                            button(("rm-root", rid as u64), t(lang, "remove_folder")).on_click(
-                                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.remove_root(rid, cx)
-                                }),
-                            ),
-                        )
-                }))
-                .child(div().flex().pt_1().child(
-                    button("purge", t(lang, "clean_missing")).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.purge_missing(cx)),
-                    ),
-                ))
-                .children(self.collections.iter().map(|c| {
-                    let cid = c.id;
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .child(div().flex_1().child(format!(
-                            "{}: {}",
-                            t(lang, "collections"),
-                            c.name
-                        )))
-                        .child(button(("rm-coll", cid as u64), "×").on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| this.delete_collection(cid, cx),
-                        )))
-                }))
-                .child(section(t(lang, "version")))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(DIM))
-                        .child(format!("Soundcrate {}", env!("CARGO_PKG_VERSION"))),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(FAINT))
-                        .child(t(lang, "shortcuts")),
-                );
+            .child(
+                segment("pk-minor", t(lang, "minor"), minor).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        if let Some((n, _)) = this.project_key {
+                            this.set_project_key(Some((n, true)), cx)
+                        }
+                    },
+                )),
+            );
         div()
-            .id("settings-overlay")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(rgba(OVERLAY))
             .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    this.settings_open = false;
-                    cx.notify();
-                }),
+            .flex_col()
+            .gap_6()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(DIM))
+                    .child(t(lang, "project_hint")),
             )
-            .child(panel)
+            .child(setting_block(
+                t(lang, "project_bpm"),
+                "",
+                div()
+                    .w(px(120.0))
+                    .h(px(30.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.0))
+                    .bg(rgb(FIELD))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(self.bpm_input.clone()),
+            ))
+            .child(setting_block(
+                t(lang, "project_key"),
+                "",
+                div().flex().flex_col().gap_2().child(keys).child(modes),
+            ))
+            .child(
+                toggle_row("match-2", t(lang, "match_project"), self.match_project).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_match_project(cx)),
+                ),
+            )
+    }
+
+    fn settings_model(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang;
+        let s = self.stats;
+        let (model_text, color) = match &self.model {
+            ModelState::Missing => (t(lang, "models_missing").to_string(), DIM),
+            ModelState::Downloading(done, total) => (download_text(lang, *done, *total), DIM),
+            ModelState::DownloadFailed(e) => {
+                (format!("{}: {e}", t(lang, "models_download_failed")), USER)
+            }
+            ModelState::Loading => (t(lang, "models_loading").to_string(), DIM),
+            ModelState::Ready => (t(lang, "models_ready").to_string(), AI),
+            ModelState::Failed(e) => (format!("{}: {e}", t(lang, "models_failed")), USER),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(DIM))
+                    .child(t(lang, "model_hint")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_color(rgb(color)).child(model_text))
+                    .when(self.model == ModelState::Ready, |d| {
+                        d.child(div().text_xs().text_color(rgb(DIM)).child(format!(
+                            "{}: {} / {}",
+                            t(lang, "heard_by_ai"),
+                            num(lang, s.embedded),
+                            num(lang, s.files)
+                        )))
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(FAINT))
+                            .child(self.models_dir().display().to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(button("choose-models", t(lang, "choose_models")).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.choose_models(cx)),
+                    ))
+                    .when(matches!(self.model, ModelState::DownloadFailed(_)), |d| {
+                        d.child(button("retry-model", t(lang, "models_retry")).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if let Some(e) = &this.engine {
+                                    e.reload_model();
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            )
+    }
+
+    fn settings_shortcuts(&self) -> impl IntoElement {
+        let lang = self.lang;
+        let cmd = if cfg!(target_os = "macos") {
+            "⌘ F"
+        } else {
+            "Ctrl F"
+        };
+        let rows: [(&str, &str); 6] = [
+            ("↑ ↓", t(lang, "sc_move")),
+            (t(lang, "space"), t(lang, "sc_play")),
+            ("F", t(lang, "sc_fav")),
+            ("S", t(lang, "sc_similar")),
+            (cmd, t(lang, "sc_search")),
+            ("Esc", t(lang, "sc_escape")),
+        ];
+        let mut list = div().flex().flex_col();
+        for (keys, what) in rows {
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(38.0))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(div().flex_1().child(what))
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(FIELD))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .text_xs()
+                            .child(keys),
+                    ),
+            );
+        }
+        list
+    }
+
+    fn about(&self) -> impl IntoElement {
+        let lang = self.lang;
+        const REPO: &str = "https://github.com/muchhugo/soundcrate";
+        let credit = |name: &'static str, by: &'static str, license: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .h(px(34.0))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .child(div().flex_1().child(name))
+                .child(div().w(px(140.0)).text_xs().text_color(rgb(DIM)).child(by))
+                .child(
+                    div()
+                        .w(px(90.0))
+                        .text_xs()
+                        .text_color(rgb(FAINT))
+                        .child(license),
+                )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(img(LOGO.clone()).size(px(64.0)).flex_none())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(26.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Soundcrate"),
+                            )
+                            .child(div().text_sm().text_color(rgb(DIM)).child(format!(
+                                "{} {}",
+                                t(lang, "version"),
+                                env!("CARGO_PKG_VERSION")
+                            ))),
+                    ),
+            )
+            .child(div().text_sm().child(t(lang, "about_text")))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        primary("about-github", t(lang, "see_on_github"))
+                            .on_click(|_, _, cx| cx.open_url(REPO)),
+                    )
+                    .child(
+                        button("about-update", t(lang, "check_updates"))
+                            .on_click(|_, _, cx| cx.open_url(&format!("{REPO}/releases/latest"))),
+                    )
+                    .child(
+                        button("about-issue", t(lang, "report_problem"))
+                            .on_click(|_, _, cx| cx.open_url(&format!("{REPO}/issues/new/choose"))),
+                    ),
+            )
+            .child(setting_block(
+                t(lang, "credits"),
+                "",
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(credit("CLAP", "LAION", "Apache-2.0"))
+                    .child(credit("GPUI", "Zed Industries", "Apache-2.0"))
+                    .child(credit("ONNX Runtime", "Microsoft", "MIT"))
+                    .child(credit("IBM Plex Sans", "IBM", "OFL-1.1"))
+                    .child(credit("Unbounded", "NaN.xyz", "OFL-1.1")),
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(FAINT))
+                    .child(format!("© 2026 Hugo Masuk · {}", t(lang, "license"))),
+            )
     }
 }
 
@@ -2227,7 +3079,7 @@ impl Render for Browser {
                     .children(self.mode_banner(cx))
                     .when(!packs_page, |d| d.children(self.active_filters(cx)))
             })
-            .when(show_list, |d| d.child(self.list_header()))
+            .when(show_list, |d| d.child(self.list_header(cx)))
             .child(body);
         let center = div()
             .flex_1()
@@ -2294,11 +3146,13 @@ impl Render for Browser {
                     .flex()
                     .overflow_hidden()
                     .child(self.sidebar(cx))
-                    .child(center),
+                    .map(|d| match self.settings {
+                        Some(section) => d.child(self.settings_page(section, cx)),
+                        None => d.child(center),
+                    }),
             )
             .children(self.player_panel(cx))
-            .child(self.status_bar(cx))
-            .when(self.settings_open, |d| d.child(self.settings(cx)))
+            .child(self.status_bar())
     }
 }
 
