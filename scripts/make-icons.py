@@ -76,8 +76,9 @@ def lid_corners():
 
 
 def mark_box():
-    """The drawing's own box, from the records' top to the crate's foot."""
+    """The drawing's own box: the records, the lid and the crate."""
     xs = [CRATE[0], CRATE[2]] + [p[0] for p in lid_corners()]
+    xs += [x + d for x, _, _ in RECORDS for d in (-RECORD_R, RECORD_R)]
     ys = [CRATE[3]] + [p[1] for p in lid_corners()] + [y - RECORD_R for _, y, _ in RECORDS]
     return (min(xs), min(ys), max(xs), max(ys))
 

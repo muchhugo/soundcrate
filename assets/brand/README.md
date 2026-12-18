@@ -34,3 +34,9 @@ python scripts/make-icons.py --font path/to/Unbounded-Black.ttf
 The name is set in Unbounded Black and turned into outlines, so the SVGs
 don't need the font. Unbounded is © 2022 The Unbounded Project Authors, under
 the SIL Open Font License 1.1 ([UNBOUNDED-OFL.txt](UNBOUNDED-OFL.txt)).
+
+The app window uses the same colours (`desktop/src/theme.rs`): ink for the
+background, paper for the text, the crate's wood for the accent and the label
+green for AI suggestions. The installer pictures in `packaging/` come from
+these files through `scripts/make-installer-art.py`; run it after
+`make-icons.py`.
