@@ -43,7 +43,14 @@ computer with a real sample library and a DAW.
 - **Installers**: the Mac disk image window (background, the app on the
   left, Applications on the right), Open Anyway in Privacy & Security, and the
   Windows setup pages with the crate pictures, in English, Portuguese and
-  Spanish. Uninstalling on Windows asks before deleting the library and model.
+  Spanish.
+- **Windows data removal**: in a disposable Windows profile, populate the
+  default Soundcrate data directory with a test database and files in
+  `covers/` and `models/`. Confirm that declining or silently uninstalling
+  preserves them and that accepting removes the directory. Repeat with a
+  directory junction inside the data folder pointing at a disposable external
+  directory: the link should go, but the target's contents should stay. If
+  the Soundcrate data directory itself is a junction, it should be left alone.
 - **Pack covers on real libraries**: packs from Splice, Loopmasters and
   others name their artwork in many ways. Check that the right image shows
   and that big images don't slow the grid.

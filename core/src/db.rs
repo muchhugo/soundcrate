@@ -308,6 +308,14 @@ pub struct NewFile {
     pub fingerprint: String,
 }
 
+/// Previously indexed metadata used to tell a changed sample from an unreadable one.
+pub(crate) struct KnownFile {
+    pub id: i64,
+    pub size: i64,
+    pub mtime: i64,
+    pub missing: bool,
+}
+
 /// What [`Library::add_scanned`] did with one part of a scan.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ScanBatch {
@@ -407,11 +415,30 @@ impl Library {
         &self,
         root: i64,
     ) -> Result<std::collections::HashMap<String, (i64, i64, i64)>> {
+        Ok(self
+            .known_files_snapshot(root)?
+            .into_iter()
+            .map(|(path, file)| (path, (file.id, file.size, file.mtime)))
+            .collect())
+    }
+
+    pub(crate) fn known_files_snapshot(
+        &self,
+        root: i64,
+    ) -> Result<std::collections::HashMap<String, KnownFile>> {
         let mut st = self
             .conn
-            .prepare("SELECT rel_path, id, size, mtime FROM files WHERE root_id = ?1")?;
+            .prepare("SELECT rel_path, id, size, mtime, missing FROM files WHERE root_id = ?1")?;
         let rows = st.query_map([root], |r| {
-            Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+            Ok((
+                r.get::<_, String>(0)?,
+                KnownFile {
+                    id: r.get(1)?,
+                    size: r.get(2)?,
+                    mtime: r.get(3)?,
+                    missing: r.get(4)?,
+                },
+            ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -538,16 +565,32 @@ impl Library {
         seen: &[i64],
         added: &[i64],
     ) -> Result<(usize, usize)> {
+        self.finish_scan_preserving(root, root_name, seen, added, &[])
+    }
+
+    /// Like finish_scan, but unobservable IDs retain their missing status.
+    pub(crate) fn finish_scan_preserving(
+        &mut self,
+        root: i64,
+        root_name: &str,
+        seen: &[i64],
+        added: &[i64],
+        unobservable: &[i64],
+    ) -> Result<(usize, usize)> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "CREATE TEMP TABLE IF NOT EXISTS seen (id INTEGER PRIMARY KEY)",
+            "CREATE TEMP TABLE IF NOT EXISTS seen (id INTEGER PRIMARY KEY, observed INTEGER NOT NULL)",
             [],
         )?;
         tx.execute("DELETE FROM temp.seen", [])?;
         {
-            let mut ins = tx.prepare("INSERT OR IGNORE INTO temp.seen (id) VALUES (?1)")?;
+            let mut ins =
+                tx.prepare("INSERT OR IGNORE INTO temp.seen (id, observed) VALUES (?1, ?2)")?;
             for id in seen.iter().chain(added) {
-                ins.execute([id])?;
+                ins.execute(params![id, true])?;
+            }
+            for id in unobservable {
+                ins.execute(params![id, false])?;
             }
         }
         let gone = tx.execute(
@@ -556,7 +599,8 @@ impl Library {
             [root],
         )?;
         tx.execute(
-            "UPDATE files SET missing = 0 WHERE root_id = ?1 AND id IN (SELECT id FROM temp.seen)",
+            "UPDATE files SET missing = 0 WHERE root_id = ?1 AND id IN
+             (SELECT id FROM temp.seen WHERE observed = 1)",
             [root],
         )?;
         let mut moved = 0;
