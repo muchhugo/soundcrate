@@ -281,6 +281,11 @@ pub struct Browser {
     /// Where the volume slider was drawn, for clicks and drags on it.
     pub volume_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     volume_drag: bool,
+    /// A press on the empty part of the window's top bar, waiting for the
+    /// mouse to move so the window follows it (Mac).
+    pub window_drag: bool,
+    /// The window fills the screen, so the Mac window buttons are hidden.
+    pub fullscreen: bool,
     /// The volume to go back to when sound is turned on again.
     volume_before_mute: f32,
     /// The section picked on the waveform, as fractions of the length.
@@ -474,6 +479,8 @@ impl Browser {
             wave_bounds: Rc::new(Cell::new(None)),
             volume_bounds: Rc::new(Cell::new(None)),
             volume_drag: false,
+            window_drag: false,
+            fullscreen: false,
             volume_before_mute: 0.8,
             selection: None,
             selecting: None,
@@ -2127,10 +2134,15 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // On the Mac the app draws its own top bar under the window
+                // buttons, and moves the window from it.
                 titlebar: Some(TitlebarOptions {
                     title: Some("Soundcrate".into()),
-                    ..Default::default()
+                    appears_transparent: view::MAC,
+                    traffic_light_position: view::MAC
+                        .then(|| gpui::point(px(16.0), px(view::LIGHTS_Y))),
                 }),
+                app_owns_titlebar_drag: view::MAC,
                 window_min_size: Some(size(px(900.0), px(560.0))),
                 app_id: Some("soundcrate".into()),
                 ..Default::default()

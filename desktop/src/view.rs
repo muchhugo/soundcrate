@@ -1,13 +1,14 @@
 //! How the browser looks: the side bar, the pages (sounds, packs, one pack),
 //! the filter panel, the player at the bottom, the status line and settings.
 
+use std::cell::Cell;
 use std::sync::{Arc, LazyLock};
 
 use gpui::{
     Anchor, AnyElement, Bounds, ClickEvent, Context, Div, ElementId, Entity, ExternalPaths,
-    FontWeight, Image, ImageFormat, MouseButton, MouseDownEvent, Render, SharedString, Stateful,
-    Svg, Window, anchored, canvas, deferred, div, fill, img, point, prelude::*, px, rgb, rgba,
-    size, svg, uniform_list,
+    FontWeight, Image, ImageFormat, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    Render, SharedString, Stateful, Svg, Window, anchored, canvas, deferred, div, fill, img, point,
+    prelude::*, px, rgb, rgba, size, svg, uniform_list,
 };
 
 /// The app icon, small, for the side bar.
@@ -29,6 +30,30 @@ use crate::text_input::TextInput;
 use crate::theme::*;
 use crate::{Browser, FilterMenu, Mode, Place, Section, ThemePref, flats, key_label, note_label};
 use gpui::WindowAppearance;
+
+/// The app draws its own top bar under the Mac window buttons.
+pub const MAC: bool = cfg!(target_os = "macos");
+/// Height of the window's top bar.
+const BAR_H: f32 = 48.0;
+/// How far down the Mac window buttons sit, to centre them in the bar.
+pub const LIGHTS_Y: f32 = 17.0;
+/// Room the Mac window buttons take at the bar's left, with the gap after.
+const LIGHTS_W: f32 = 86.0;
+/// Where the side bar's words start, so headings and items line up.
+const SIDE_X: f32 = 18.0;
+
+thread_local! {
+    /// Where the last press on a button or field landed. The top bar moves
+    /// the window only for a press on its empty part.
+    static CONTROL_PRESS: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
+}
+
+/// Marks `e` as a control, so a press on it doesn't move the window.
+fn control<E: InteractiveElement>(e: E) -> E {
+    e.on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, _, _| {
+        CONTROL_PRESS.set(Some(ev.position))
+    })
+}
 
 /// Height of a row in the sample list, normal and compact.
 const ROW_H: f32 = 52.0;
@@ -114,8 +139,7 @@ fn chip(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) -> St
 }
 
 fn base_button(id: impl Into<ElementId>) -> Stateful<Div> {
-    div()
-        .id(id)
+    control(div().id(id))
         .flex_none()
         .flex()
         .items_center()
@@ -168,8 +192,7 @@ fn icon_text_button(
 }
 
 fn icon_button(id: impl Into<ElementId>, name: &'static str, color: u32) -> Stateful<Div> {
-    div()
-        .id(id)
+    control(div().id(id))
         .flex_none()
         .size(px(28.0))
         .rounded(px(14.0))
@@ -183,7 +206,7 @@ fn icon_button(id: impl Into<ElementId>, name: &'static str, color: u32) -> Stat
 
 fn heading(text: &'static str) -> Div {
     div()
-        .px_4()
+        .px(px(SIDE_X))
         .pt_4()
         .pb_1()
         .text_size(px(11.0))
@@ -198,7 +221,7 @@ fn heading_with_add(text: &'static str, id: &'static str) -> Stateful<Div> {
         .group(id)
         .flex()
         .items_center()
-        .pl_4()
+        .pl(px(SIDE_X))
         .pr(px(14.0))
         .pt_4()
         .pb_1()
@@ -226,7 +249,7 @@ fn side_item(
     id: impl Into<ElementId>,
     _icon: &'static str,
     text: impl Into<SharedString>,
-    count: Option<i64>,
+    count: Option<String>,
     on: bool,
 ) -> Stateful<Div> {
     div()
@@ -253,12 +276,7 @@ fn side_item(
                 .child(text.into()),
         )
         .when_some(count, |d, c| {
-            d.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(DIM()))
-                    .child(c.to_string()),
-            )
+            d.child(div().text_size(px(11.0)).text_color(rgb(DIM())).child(c))
         })
 }
 
@@ -512,17 +530,79 @@ impl Browser {
             .into_any_element()
     }
 
-    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.lang;
+    /// The bar across the top of the window. On the Mac it sits under the
+    /// window buttons and moves the window when dragged by its empty part,
+    /// and a double click zooms it, like any Mac title bar.
+    fn window_bar(&self, id: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let lights = MAC && !self.fullscreen;
         div()
+            .id(id)
+            .relative()
             .flex()
             .flex_none()
             .items_center()
             .gap_2()
-            .px_4()
-            .h(px(56.0))
+            .h(px(BAR_H))
+            .pl(px(if lights { LIGHTS_W } else { 16.0 }))
+            .pr_4()
             .border_b_1()
             .border_color(rgb(BORDER()))
+            .when(MAC, |d| {
+                d.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, e: &MouseDownEvent, window, _| {
+                        if CONTROL_PRESS.take() == Some(e.position) {
+                            return;
+                        }
+                        if e.click_count == 2 {
+                            this.window_drag = false;
+                            window.titlebar_double_click();
+                        } else {
+                            this.window_drag = true;
+                        }
+                    }),
+                )
+                .on_mouse_move(cx.listener(
+                    |this, _: &MouseMoveEvent, window, _| {
+                        if std::mem::take(&mut this.window_drag) {
+                            window.start_window_move();
+                        }
+                    },
+                ))
+            })
+    }
+
+    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang;
+        let search = control(
+            div()
+                .flex_1()
+                .max_w(px(520.0))
+                .h(px(32.0))
+                .px_3()
+                .rounded(px(16.0))
+                .bg(rgb(FIELD()))
+                .border_1()
+                .border_color(if self.phrase_mode {
+                    rgb(TEXT())
+                } else {
+                    rgb(FIELD())
+                })
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(icon(
+                    if self.phrase_mode {
+                        "sparkle"
+                    } else {
+                        "search"
+                    },
+                    14.0,
+                    if self.phrase_mode { TEXT() } else { DIM() },
+                ))
+                .child(div().flex_1().min_w_0().child(self.search.clone())),
+        );
+        self.window_bar("top-bar", cx)
             .child(
                 icon_button(
                     "back",
@@ -550,30 +630,11 @@ impl Browser {
             .child(
                 div()
                     .flex_1()
-                    .max_w(px(560.0))
-                    .h(px(34.0))
-                    .px_3()
-                    .rounded(px(4.0))
-                    .bg(rgb(FIELD()))
-                    .border_1()
-                    .border_color(if self.phrase_mode {
-                        rgb(AI())
-                    } else {
-                        rgb(BORDER())
-                    })
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(icon(
-                        if self.phrase_mode {
-                            "sparkle"
-                        } else {
-                            "search"
-                        },
-                        14.0,
-                        if self.phrase_mode { AI() } else { FAINT() },
-                    ))
-                    .child(div().flex_1().child(self.search.clone())),
+                    .justify_center()
+                    .px_4()
+                    .child(search),
             )
             .child(
                 icon_text_button("phrase", "sparkle", t(lang, "by_sound"), self.phrase_mode)
@@ -586,19 +647,6 @@ impl Browser {
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_match_project(cx)),
                     ),
-            )
-            .child(div().flex_1())
-            .child(
-                icon_button("settings", "settings", DIM()).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        if this.settings.is_some() {
-                            this.settings = None;
-                            cx.notify();
-                        } else {
-                            this.open_settings(Section::General, cx);
-                        }
-                    },
-                )),
             )
     }
 
@@ -619,7 +667,7 @@ impl Browser {
                     "all",
                     "sounds",
                     t(lang, "sounds"),
-                    Some(self.total_files()),
+                    Some(num(lang, self.total_files())),
                     here(Place::All),
                 )
                 .on_click(
@@ -631,7 +679,7 @@ impl Browser {
                     "packs",
                     "packs",
                     t(lang, "packs"),
-                    Some(self.packs.len() as i64),
+                    Some(num(lang, self.packs.len() as i64)),
                     in_packs,
                 )
                 .on_click(
@@ -688,7 +736,7 @@ impl Browser {
                     ("coll", id as u64),
                     "collection",
                     c.name.clone(),
-                    Some(c.files),
+                    Some(num(lang, c.files)),
                     here(Place::Collection(id)),
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -711,7 +759,8 @@ impl Browser {
         } else if self.collections.is_empty() {
             list = list.child(
                 div()
-                    .px_4()
+                    .px(px(SIDE_X))
+                    .pr_4()
                     .py_1()
                     .text_xs()
                     .text_color(rgb(FAINT()))
@@ -729,7 +778,7 @@ impl Browser {
                     ("root", id as u64),
                     "folder",
                     r.name.clone(),
-                    Some(r.files),
+                    Some(num(lang, r.files)),
                     here(Place::Root(id)),
                 )
                 .when(!r.online, |d| d.text_color(rgb(FAINT())))
@@ -758,15 +807,16 @@ impl Browser {
             .text_sm()
             .child(
                 div()
-                    .h(px(56.0))
                     .flex_none()
-                    .px_4()
+                    .px(px(SIDE_X))
+                    .pt(px(16.0))
+                    .pb_1()
                     .flex()
                     .items_center()
                     .gap_2()
                     .font_weight(FontWeight::BOLD)
-                    .text_base()
-                    .child(img(LOGO.clone()).size(px(24.0)).flex_none())
+                    .text_size(px(15.0))
+                    .child(img(LOGO.clone()).size(px(20.0)).flex_none())
                     .child("Soundcrate"),
             )
             .child(list)
@@ -836,9 +886,19 @@ impl Browser {
                 .child(
                     div()
                         .flex()
+                        .gap_2()
                         .text_xs()
-                        .child(div().flex_1().child(title))
-                        .child(div().text_color(rgb(DIM())).child(format!(
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(DIM()))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(title),
+                        )
+                        .child(div().flex_none().child(format!(
                             "{} / {}",
                             num(lang, done),
                             num(lang, total)
@@ -863,22 +923,24 @@ impl Browser {
         Some(
             div()
                 .flex_none()
-                .px_4()
+                .px(px(SIDE_X))
                 .py_3()
                 .border_t_1()
                 .border_color(rgb(BORDER()))
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap(px(10.0))
                 .when_some(reading, |d, found| {
                     d.child(
                         div()
                             .text_xs()
                             .flex()
-                            .gap_1()
+                            .gap_2()
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
+                                    .text_color(rgb(DIM()))
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .text_ellipsis()
@@ -887,12 +949,7 @@ impl Browser {
                                         None => t(lang, "looking").to_string(),
                                     }),
                             )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_color(rgb(DIM()))
-                                    .child(num(lang, found as i64)),
-                            ),
+                            .child(div().flex_none().child(num(lang, found as i64))),
                     )
                 })
                 .when(s.analyzed < s.files, |d| {
@@ -904,31 +961,25 @@ impl Browser {
                 .when(ai && s.embedded < s.files, |d| {
                     d.child(line(t(lang, "heard_by_ai"), s.embedded, s.files))
                 })
+                .child(div().text_xs().text_color(rgb(FAINT())).child(note))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .child(div().flex_1().text_color(rgb(FAINT())).child(note))
-                        .child(
-                            div()
-                                .id("pause")
-                                .flex_none()
-                                .cursor_pointer()
-                                .underline()
-                                .hover(|s| s.text_color(rgb(ACCENT_HOVER())))
-                                .child(if paused {
-                                    t(lang, "resume")
-                                } else {
-                                    t(lang, "pause")
-                                })
-                                .on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.toggle_pause(cx)
-                                    }),
-                                ),
-                        ),
+                    div().flex().child(
+                        div()
+                            .id("pause")
+                            .text_xs()
+                            .text_color(rgb(DIM()))
+                            .cursor_pointer()
+                            .underline()
+                            .hover(|s| s.text_color(rgb(TEXT())))
+                            .child(if paused {
+                                t(lang, "resume")
+                            } else {
+                                t(lang, "pause")
+                            })
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx)),
+                            ),
+                    ),
                 ),
         )
     }
@@ -2700,15 +2751,19 @@ impl Browser {
                     })),
             );
 
-        let total = row.duration.unwrap_or(0.0);
-        let now = progress.map(|p| p * total).unwrap_or(0.0);
-        let time = |secs: f32| {
+        // Not measured yet: the file being played knows. Unknown stays blank
+        // instead of a wrong 0:00.
+        let total = row
+            .duration
+            .or_else(|| self.player.length().filter(|_| self.playing == Some(id)));
+        let now = progress.zip(total).map(|(p, t)| p * t);
+        let time = |secs: Option<f32>| {
             div()
                 .flex_none()
                 .w(px(34.0))
                 .text_xs()
                 .text_color(rgb(FAINT()))
-                .child(clock(secs))
+                .children(secs.map(clock))
         };
         let wave = div()
             .flex_1()
@@ -2716,7 +2771,7 @@ impl Browser {
             .flex()
             .items_center()
             .gap_2()
-            .child(time(now).flex().justify_end())
+            .child(time(now.or(total.map(|_| 0.0))).flex().justify_end())
             .child(self.waveform(cx))
             .child(time(total));
 
@@ -2885,10 +2940,10 @@ impl Browser {
     fn settings_page(&self, section: Section, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang;
         let mut nav = div()
-            .w(px(200.0))
+            .w(px(210.0))
             .flex_none()
             .h_full()
-            .pt_4()
+            .pt(px(14.0))
             .border_r_1()
             .border_color(rgb(BORDER()))
             .flex()
@@ -2933,15 +2988,7 @@ impl Browser {
             .flex_col()
             .overflow_hidden()
             .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .h(px(56.0))
-                    .border_b_1()
-                    .border_color(rgb(BORDER()))
+                self.window_bar("settings-bar", cx)
                     .child(
                         icon_button("settings-back", "back", TEXT()).on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
@@ -2950,13 +2997,24 @@ impl Browser {
                             },
                         )),
                     )
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
-                        if section == Section::About {
-                            t(lang, "about")
-                        } else {
-                            t(lang, "settings")
-                        },
-                    )),
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top_0()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if section == Section::About {
+                                t(lang, "about")
+                            } else {
+                                t(lang, "settings")
+                            }),
+                    ),
             )
             .child(
                 div().flex_1().flex().overflow_hidden().child(nav).child(
@@ -3478,26 +3536,26 @@ impl Browser {
     fn about(&self) -> impl IntoElement {
         let lang = self.lang;
         const REPO: &str = "https://github.com/muchhugo/soundcrate";
+        // Three columns of fixed width, so every row lines up.
         let credit = |name: &'static str, by: &'static str, license: &'static str| {
             div()
                 .flex()
                 .items_center()
-                .h(px(34.0))
+                .gap_4()
+                .h(px(36.0))
                 .border_b_1()
                 .border_color(rgb(BORDER()))
-                .child(div().flex_1().child(name))
+                .text_sm()
+                .child(div().w(px(160.0)).flex_none().child(name))
+                .child(div().flex_1().min_w_0().text_color(rgb(DIM())).child(by))
                 .child(
                     div()
-                        .w(px(140.0))
+                        .w(px(96.0))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
                         .text_xs()
                         .text_color(rgb(DIM()))
-                        .child(by),
-                )
-                .child(
-                    div()
-                        .w(px(90.0))
-                        .text_xs()
-                        .text_color(rgb(FAINT()))
                         .child(license),
                 )
         };
@@ -3548,18 +3606,26 @@ impl Browser {
                             .on_click(|_, _, cx| cx.open_url(&format!("{REPO}/issues/new/choose"))),
                     ),
             )
-            .child(setting_block(
-                t(lang, "credits"),
-                "",
+            .child(
                 div()
                     .flex()
                     .flex_col()
+                    .child(
+                        div()
+                            .pb(px(6.0))
+                            .border_b_1()
+                            .border_color(rgb(BORDER()))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(DIM()))
+                            .child(t(lang, "credits")),
+                    )
                     .child(credit("CLAP", "LAION", "Apache-2.0"))
                     .child(credit("GPUI", "Zed Industries", "Apache-2.0"))
                     .child(credit("ONNX Runtime", "Microsoft", "MIT"))
                     .child(credit("IBM Plex Sans", "IBM", "OFL-1.1"))
                     .child(credit("Unbounded", "NaN.xyz", "OFL-1.1")),
-            ))
+            )
             .child(
                 div()
                     .text_xs()
@@ -3580,6 +3646,7 @@ impl Render for Browser {
             ),
         });
         self.narrow = window.viewport_size().width < px(NARROW_W);
+        self.fullscreen = window.is_fullscreen();
         let packs_page = self.place == Place::Packs && matches!(self.mode, Mode::Normal);
         let no_library = self.roots.is_empty();
         let body = if no_library {
@@ -3614,7 +3681,6 @@ impl Render for Browser {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(self.top_bar(cx))
             .child(page);
         div()
             .id("browser")
@@ -3658,21 +3724,31 @@ impl Render for Browser {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.press = None;
+                    this.window_drag = false;
                     this.wave_up(cx);
                 }),
             )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.dropped(paths, cx)))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .overflow_hidden()
-                    .child(self.sidebar(cx))
-                    .map(|d| match self.settings {
-                        Some(section) => d.child(self.settings_page(section, cx)),
-                        None => d.child(center),
-                    }),
-            )
+            .map(|d| match self.settings {
+                // Settings take the whole window, under their own bar.
+                Some(section) => d.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .overflow_hidden()
+                        .child(self.settings_page(section, cx)),
+                ),
+                None => d.child(self.top_bar(cx)).child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .overflow_hidden()
+                        .child(self.sidebar(cx))
+                        .child(center),
+                ),
+            })
             .children(self.player_panel(cx))
     }
 }

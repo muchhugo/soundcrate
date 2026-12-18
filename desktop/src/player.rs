@@ -5,9 +5,74 @@
 use std::fs::File;
 use std::num::NonZero;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use rodio::DeviceTrait;
+use rodio::cpal::traits::HostTrait;
+use rodio::cpal::{self, BufferSize, ErrorKind};
+use rodio::stream::{DeviceSinkBuilder, DeviceSinkError};
 use soundcrate_core::audio::PlanarAudio;
+
+/// Opens the output the system uses now, or any other that works.
+///
+/// rodio's own default asks the device for a fixed 50 ms buffer. Some Mac
+/// outputs refuse that size (an audio interface, Bluetooth, a device another
+/// app holds) and the whole open fails. Here each device first gets its own
+/// default buffer, then every format it lists, before moving to the next.
+fn open_output(broken: &Arc<AtomicBool>) -> Result<rodio::MixerDeviceSink, String> {
+    let host = cpal::default_host();
+    let default = host.default_output_device();
+    let default_id = default.as_ref().and_then(|d| d.id().ok());
+    let others = host
+        .output_devices()
+        .map(|all| {
+            all.filter(|d| default_id.is_none() || d.id().ok() != default_id)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut first_error = None;
+    for device in default.into_iter().chain(others) {
+        match open_device(device, broken) {
+            Ok(sink) => return Ok(sink),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| describe(&DeviceSinkError::NoDevice)))
+}
+
+fn open_device(
+    device: cpal::Device,
+    broken: &Arc<AtomicBool>,
+) -> Result<rodio::MixerDeviceSink, String> {
+    let flag = broken.clone();
+    let on_error = move |e: cpal::Error| {
+        // A missed buffer is a click, not a dead output.
+        if e.kind() != ErrorKind::Xrun {
+            flag.store(true, Ordering::Relaxed);
+        }
+    };
+    let config = device
+        .default_output_config()
+        .map_err(|e| describe(&DeviceSinkError::DefaultSinkConfigError(e)))?;
+    let builder = DeviceSinkBuilder::default()
+        .with_device(device)
+        .with_supported_config(&config)
+        .with_buffer_size(BufferSize::Default)
+        .with_error_callback(on_error);
+    builder.open_sink_or_fallback().map_err(|e| describe(&e))
+}
+
+/// The error and what the system said under it, so a report says why.
+fn describe(e: &DeviceSinkError) -> String {
+    match std::error::Error::source(e) {
+        Some(cause) => format!("{e}: {cause}"),
+        None => e.to_string(),
+    }
+}
 
 pub struct Player {
     /// Opened on the first play, so the app starts even with no sound device.
@@ -17,6 +82,8 @@ pub struct Player {
     length: Option<Duration>,
     /// 0 to 1.
     volume: f32,
+    /// Set by the sound system when the output stops working.
+    broken: Arc<AtomicBool>,
 }
 
 impl Default for Player {
@@ -27,6 +94,7 @@ impl Default for Player {
             started: None,
             length: None,
             volume: 0.8,
+            broken: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -64,9 +132,14 @@ impl Player {
     }
 
     fn device(&mut self) -> Result<&rodio::MixerDeviceSink, String> {
+        // The output went away (unplugged headphones, another app took the
+        // interface): open whatever is the default now.
+        if self.broken.swap(false, Ordering::Relaxed) {
+            self.player = None;
+            self.device = None;
+        }
         if self.device.is_none() {
-            let mut device =
-                rodio::DeviceSinkBuilder::open_default_sink().map_err(|e| e.to_string())?;
+            let mut device = open_output(&self.broken)?;
             device.log_on_drop(false);
             self.device = Some(device);
         }
@@ -123,6 +196,11 @@ impl Player {
     }
 
     /// How far through the sound playback is, 0 to 1, while it plays.
+    /// How long the sound playing lasts, when known.
+    pub fn length(&self) -> Option<f32> {
+        self.length.map(|l| l.as_secs_f32())
+    }
+
     pub fn progress(&self) -> Option<f32> {
         self.started?;
         let len = self.length?;
