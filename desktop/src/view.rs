@@ -840,10 +840,8 @@ impl Browser {
                     .pb_1()
                     .flex()
                     .items_center()
-                    .gap_2()
                     .font_weight(FontWeight::BOLD)
                     .text_size(px(15.0))
-                    .child(img(LOGO.clone()).size(px(20.0)).flex_none())
                     .child("Soundcrate"),
             )
             .child(list)
