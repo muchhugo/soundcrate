@@ -605,7 +605,32 @@ impl Library {
     // ---- reading ----------------------------------------------------------
 
     pub fn query(&self, q: &Query) -> Result<Vec<Row>> {
-        let mut sql = String::from(ROW_SELECT);
+        let (mut sql, args) = Self::query_sql(q, false);
+        sql.push_str(&order_by(q));
+        if let Some(l) = q.limit {
+            sql.push_str(&format!(" LIMIT {l}"));
+        }
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), row_from)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Unordered IDs of the entire matching set for ranking after filtering.
+    pub fn matching_ids(&self, q: &Query) -> Result<std::collections::HashSet<i64>> {
+        let (sql, args) = Self::query_sql(q, true);
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn query_sql(q: &Query, ids_only: bool) -> (String, Vec<rusqlite::types::Value>) {
+        let mut sql = if ids_only {
+            String::from(
+                "SELECT f.id FROM files f JOIN roots r ON r.id = f.root_id LEFT JOIN favorites fav ON fav.file_id = f.id",
+            )
+        } else {
+            String::from(ROW_SELECT)
+        };
         let mut wh: Vec<String> = vec!["f.missing = 0".into(), "r.online = 1".into()];
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         let arg = |v: rusqlite::types::Value, args: &mut Vec<rusqlite::types::Value>| {
@@ -690,13 +715,7 @@ impl Library {
         }
         sql.push_str(" WHERE ");
         sql.push_str(&wh.join(" AND "));
-        sql.push_str(&order_by(q));
-        if let Some(l) = q.limit {
-            sql.push_str(&format!(" LIMIT {l}"));
-        }
-        let mut st = self.conn.prepare(&sql)?;
-        let rows = st.query_map(rusqlite::params_from_iter(args), row_from)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        (sql, args)
     }
 
     pub fn row(&self, id: i64) -> Result<Option<Row>> {

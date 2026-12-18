@@ -924,9 +924,25 @@ impl Browser {
                 } else {
                     index.nearest(&v, SIMILAR_RESULTS * 4, exclude)
                 };
-                q.ids = Some(nearest.iter().map(|(id, _)| *id).collect());
-                let by_id: HashMap<i64, Row> =
-                    lib.query(&q)?.into_iter().map(|r| (r.id, r)).collect();
+                let mut candidates = q.clone();
+                candidates.ids = Some(nearest.iter().map(|(id, _)| *id).collect());
+                let rows = lib.query(&candidates)?;
+                let (nearest, rows) = if rows.len() < SIMILAR_RESULTS {
+                    // A narrow filter can eliminate every high-ranked result.
+                    // Rank the full eligible set before giving up on matches.
+                    let allowed = lib.matching_ids(&q)?;
+                    let nearest = index.nearest_matching(
+                        &v,
+                        SIMILAR_RESULTS,
+                        |id| Some(id) != exclude && allowed.contains(&id),
+                        phrase,
+                    );
+                    q.ids = Some(nearest.iter().map(|(id, _)| *id).collect());
+                    (nearest, lib.query(&q)?)
+                } else {
+                    (nearest, rows)
+                };
+                let by_id: HashMap<i64, Row> = rows.into_iter().map(|r| (r.id, r)).collect();
                 let mut out = Vec::new();
                 let mut scores = HashMap::new();
                 for (id, s) in nearest {

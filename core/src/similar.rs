@@ -261,6 +261,25 @@ impl VectorIndex {
         self.top(k, exclude, |i| self.raw_score(i, query, base))
     }
 
+    /// Ranks only IDs allowed by the active library filters.
+    pub fn nearest_matching(
+        &self,
+        query: &[f32],
+        k: usize,
+        allowed: impl Fn(i64) -> bool,
+        raw: bool,
+    ) -> Vec<(i64, f32)> {
+        if raw {
+            let base = dot(&self.mean, query);
+            self.top_matching(k, allowed, |i| self.raw_score(i, query, base))
+        } else {
+            let Some((q, _)) = self.center(query) else {
+                return Vec::new();
+            };
+            self.top_matching(k, allowed, |i| self.centered_score(i, &q))
+        }
+    }
+
     /// Plain similarity of the vector at `i` to `query`, given `base`, the
     /// average's similarity to it.
     fn raw_score(&self, i: usize, query: &[f32], base: f32) -> f32 {
@@ -268,8 +287,17 @@ impl VectorIndex {
     }
 
     fn top(&self, k: usize, exclude: Option<i64>, score: impl Fn(usize) -> f32) -> Vec<(i64, f32)> {
+        self.top_matching(k, |id| Some(id) != exclude, score)
+    }
+
+    fn top_matching(
+        &self,
+        k: usize,
+        allowed: impl Fn(i64) -> bool,
+        score: impl Fn(usize) -> f32,
+    ) -> Vec<(i64, f32)> {
         let mut all: Vec<(i64, f32)> = (0..self.len())
-            .filter(|&i| self.norm[i] > 0.0 && Some(self.ids[i]) != exclude)
+            .filter(|&i| self.norm[i] > 0.0 && allowed(self.ids[i]))
             .map(|i| (self.ids[i], score(i)))
             .collect();
         let k = k.min(all.len());
@@ -511,6 +539,18 @@ mod tests {
             ix.insert(id, &unit(&v));
         }
         ix
+    }
+
+    #[test]
+    fn nearest_matching_ranks_eligible_samples_instead_of_filtering_global_top() {
+        let index = VectorIndex::new(2, vec![1, 2, 3], vec![1.0, 0.0, 0.8, 0.2, 0.0, 1.0]);
+        let q = [1.0, 0.0];
+        for raw in [false, true] {
+            let unrestricted = index.nearest_matching(&q, 1, |_| true, raw);
+            assert_ne!(unrestricted[0].0, 3);
+            let filtered = index.nearest_matching(&q, 1, |id| id == 3, raw);
+            assert_eq!(filtered[0].0, 3);
+        }
     }
 
     #[test]
