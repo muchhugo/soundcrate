@@ -282,7 +282,16 @@ impl Tree {
     }
 
     /// A folder that holds several packs.
-    fn is_pile(&self, dir: &str) -> bool {
+    fn is_pile<'a>(&'a self, dir: &'a str, memo: &mut HashMap<&'a str, bool>) -> bool {
+        if let Some(&is_pile) = memo.get(dir) {
+            return is_pile;
+        }
+        let is_pile = self.classify_pile(dir, memo);
+        memo.insert(dir, is_pile);
+        is_pile
+    }
+
+    fn classify_pile<'a>(&'a self, dir: &'a str, memo: &mut HashMap<&'a str, bool>) -> bool {
         let name = last_part(dir);
         let kids: Vec<&String> = self
             .sounding_children(dir)
@@ -300,7 +309,7 @@ impl Tree {
         }
         // A folder that leads to packs further down, like Splice's
         // "sounds/packs".
-        if self.sounding_children(dir).any(|c| self.is_pile(c)) {
+        if self.sounding_children(dir).any(|c| self.is_pile(c, memo)) {
             return true;
         }
         // Several plain folders and nothing else: most likely a shelf of
@@ -318,8 +327,11 @@ impl Tree {
         let mut out = HashMap::new();
         // The library folder is one pack when everything in it is sorted
         // into kinds of sounds, or it has a cover of its own.
-        let root_is_pack = !self.is_pile("")
-            && !self.sounding_children("").any(|c| self.is_pile(c))
+        let mut memo = HashMap::new();
+        let root_is_pack = !self.is_pile("", &mut memo)
+            && !self
+                .sounding_children("")
+                .any(|c| self.is_pile(c, &mut memo))
             && (self.dir("").image
                 || (self.has_part_child("")
                     && self
@@ -328,7 +340,7 @@ impl Tree {
         if root_is_pack {
             self.assign("", "", &mut out);
         } else {
-            self.walk_pile("", &mut out);
+            self.walk_pile("", &mut out, &mut memo);
         }
         out
     }
@@ -345,15 +357,20 @@ impl Tree {
 
     /// `dir` holds packs: decide for each folder in it. Files right in it
     /// make a pack named after it.
-    fn walk_pile(&self, dir: &str, out: &mut HashMap<String, String>) {
+    fn walk_pile<'a>(
+        &'a self,
+        dir: &'a str,
+        out: &mut HashMap<String, String>,
+        memo: &mut HashMap<&'a str, bool>,
+    ) {
         if self.dir(dir).audio > 0 {
             out.insert(dir.to_string(), dir.to_string());
         }
         for c in self.sounding_children(dir) {
             // A "Loops" folder next to packs is a pack of its own, unless
             // it holds packs too.
-            if self.is_pile(c) {
-                self.walk_pile(c, out);
+            if self.is_pile(c, memo) {
+                self.walk_pile(c, out, memo);
             } else {
                 self.assign(c, c, out);
             }
