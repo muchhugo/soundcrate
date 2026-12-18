@@ -249,17 +249,16 @@ def logo(font_path, ink, groove):
 
 
 def social(font_path):
-    h = 300
+    """The light logo, centred on paper, as wide as fits."""
+    h = 220
     m, mw, k = placed_mark(0, 0, h)
     size = (CRATE[3] - CRATE[1]) * k * 0.86 / 0.768
-    text, end = name(font_path, 0, 0, size, INK, GROOVE)
-    gap = 24
-    x0 = (1280 - (mw + gap + end)) / 2
-    top = (640 - h) / 2
+    text, end = name(font_path, mw + 16, h, size, INK, GROOVE)
+    s = min(1040 / end, 320 / h)
+    x0, y0 = (1280 - end * s) / 2, (640 - h * s) / 2
     body = (
         f'<rect width="1280" height="640" fill="{PAPER}"/>'
-        f'<g transform="translate({x0:.1f} {top:.1f})">{m}</g>'
-        f'<g transform="translate({x0 + mw + gap:.1f} {top + h:.1f})">{text}</g>'
+        f'<g transform="translate({x0:.1f} {y0:.1f}) scale({s:.4f})">{m}{text}</g>'
     )
     return svg(1280, 640, body)
 
