@@ -905,50 +905,62 @@ impl Browser {
         let phrase = matches!(self.mode, Mode::Phrase { .. });
         let index = self.index.clone();
         let task = cx.background_spawn(async move {
-            let lib = Library::open(&db)?;
-            if place == Place::Duplicates {
-                let groups = lib.exact_duplicates()?;
-                let ids: Vec<i64> = groups.into_iter().flatten().collect();
-                return Ok::<_, anyhow::Error>((lib.rows(&ids)?, HashMap::new()));
-            }
-            let Some(v) = vector else {
-                return Ok((lib.query(&q)?, HashMap::new()));
-            };
-            // The closest sounds first, then only those are read; asking
-            // for more than shown, since filters may drop some.
-            let nearest = if phrase {
-                index.nearest_raw(&v, SIMILAR_RESULTS * 4, exclude)
-            } else {
-                index.nearest(&v, SIMILAR_RESULTS * 4, exclude)
-            };
-            q.ids = Some(nearest.iter().map(|(id, _)| *id).collect());
-            let by_id: HashMap<i64, Row> = lib.query(&q)?.into_iter().map(|r| (r.id, r)).collect();
-            let mut out = Vec::new();
-            let mut scores = HashMap::new();
-            for (id, s) in nearest {
-                if let Some(r) = by_id.get(&id) {
-                    out.push(r.clone());
-                    scores.insert(id, s);
-                    if out.len() >= SIMILAR_RESULTS {
-                        break;
+            let result = (|| {
+                let lib = Library::open(&db)?;
+                if place == Place::Duplicates {
+                    let groups = lib.exact_duplicates()?;
+                    let ids: Vec<i64> = groups.into_iter().flatten().collect();
+                    return Ok::<_, anyhow::Error>((lib.rows(&ids)?, HashMap::new()));
+                }
+                let Some(v) = vector else {
+                    return Ok((lib.query(&q)?, HashMap::new()));
+                };
+                // The closest sounds first, then only those are read; asking
+                // for more than shown, since filters may drop some.
+                let nearest = if phrase {
+                    index.nearest_raw(&v, SIMILAR_RESULTS * 4, exclude)
+                } else {
+                    index.nearest(&v, SIMILAR_RESULTS * 4, exclude)
+                };
+                q.ids = Some(nearest.iter().map(|(id, _)| *id).collect());
+                let by_id: HashMap<i64, Row> =
+                    lib.query(&q)?.into_iter().map(|r| (r.id, r)).collect();
+                let mut out = Vec::new();
+                let mut scores = HashMap::new();
+                for (id, s) in nearest {
+                    if let Some(r) = by_id.get(&id) {
+                        out.push(r.clone());
+                        scores.insert(id, s);
+                        if out.len() >= SIMILAR_RESULTS {
+                            break;
+                        }
                     }
                 }
-            }
-            Ok((out, scores))
+                Ok((out, scores))
+            })();
+            result.map(|(rows, scores)| {
+                let row_pos: HashMap<_, _> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| (row.id, i))
+                    .collect();
+                (rows, scores, row_pos)
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 if this.generation != generation {
+                    cx.background_spawn(async move { drop(result) }).detach();
                     return;
                 }
                 match result {
-                    Ok((rows, scores)) => {
-                        this.row_pos = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
-                        // Freeing a list of a few hundred thousand rows
-                        // takes a moment; not on the window's time.
-                        let old = std::mem::replace(&mut this.rows, rows);
-                        cx.background_spawn(async move { drop(old) }).detach();
+                    Ok((rows, scores, row_pos)) => {
+                        // Keep index construction and large deallocations off the UI thread.
+                        let old_rows = std::mem::replace(&mut this.rows, rows);
+                        let old_positions = std::mem::replace(&mut this.row_pos, row_pos);
+                        cx.background_spawn(async move { drop((old_rows, old_positions)) })
+                            .detach();
                         this.scores = scores;
                         this.loaded = true;
                     }
