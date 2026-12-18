@@ -106,12 +106,18 @@ fn load_session(model: &Path) -> Result<Session> {
 
 /// Takes the `[batch, DIM]` "embedding" output and returns unit-length rows.
 fn embeddings(outputs: &ort::session::SessionOutputs, batch: usize) -> Result<Vec<Vec<f32>>> {
-    let (shape, data) = outputs["embedding"]
+    let (shape, data) = outputs
+        .get("embedding")
+        .ok_or_else(|| anyhow!("model did not return an embedding"))?
         .try_extract_tensor::<f32>()
         .map_err(|e| anyhow!("{e}"))?;
     ensure!(
         shape.len() == 2 && shape[0] as usize == batch && shape[1] as usize == DIM,
         "unexpected output shape {shape:?}"
+    );
+    ensure!(
+        data.iter().all(|x| x.is_finite()),
+        "model returned non-finite embeddings"
     );
     Ok(data
         .as_chunks::<DIM>()
