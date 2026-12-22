@@ -449,6 +449,9 @@ fn analysis_thread(
         }
         let results = parallel_map(&batch, workers, |(_, path)| measure(path));
         for ((id, _), r) in batch.iter().zip(results) {
+            // A file that makes the decoder panic is marked unreadable, so
+            // the next start doesn't stop on it again.
+            let r = r.flatten();
             let saved = match r {
                 Some((a, peaks)) => lib.save_analysis(*id, &a, &peaks),
                 None => lib.save_unreadable(*id),
@@ -484,26 +487,40 @@ fn measure(path: &Path) -> Option<(analysis::Analysis, Vec<(f32, f32)>)> {
     Some((a, peaks))
 }
 
-/// Runs `f` on every item using `workers` threads, keeping the order.
+/// Runs `f` on every item using `workers` threads, keeping the order. An
+/// item whose `f` panics gives `None`, and the others go on: one broken file
+/// must not stop the analysis of a whole library.
 fn parallel_map<T: Sync, R: Send>(
     items: &[T],
     workers: usize,
     f: impl Fn(&T) -> R + Sync,
-) -> Vec<R> {
+) -> Vec<Option<R>> {
     let chunk = items.len().div_ceil(workers.max(1)).max(1);
     std::thread::scope(|s| {
         let handles: Vec<_> = items
             .chunks(chunk)
             .map(|c| {
                 let f = &f;
-                s.spawn(move || c.iter().map(f).collect::<Vec<R>>())
+                s.spawn(move || {
+                    c.iter()
+                        .map(|item| {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item))).ok()
+                        })
+                        .collect::<Vec<Option<R>>>()
+                })
             })
             .collect();
         handles
             .into_iter()
-            .flat_map(|h| h.join().expect("worker panicked"))
+            .flat_map(|h| h.join().unwrap_or_default())
             .collect()
     })
+}
+
+/// The model gave no usable answer for this clip, as opposed to failing to
+/// run at all.
+fn unhearable(e: &anyhow::Error) -> bool {
+    e.to_string().contains("non-finite")
 }
 
 // ---- AI: listening, phrase search and labels -----------------------------------
@@ -614,6 +631,7 @@ fn ai_thread(
                 let mut ok_ids = Vec::new();
                 let mut ok_clips = Vec::new();
                 for ((id, _), c) in batch.iter().zip(clips) {
+                    let c = c.flatten();
                     match c {
                         Some(c) => {
                             ok_ids.push(*id);
@@ -634,6 +652,26 @@ fn ai_thread(
                             for (id, v) in ids.iter().zip(vecs) {
                                 let _ = lib.save_embedding(*id, MODEL_ID, &v);
                                 out.push((*id, v));
+                            }
+                        }
+                        // One bad clip fails its whole batch. Try them one by
+                        // one, and keep a zero vector for a clip the model
+                        // can't hear, so the queue doesn't stop on it forever.
+                        Err(e) if clips.len() > 1 || unhearable(&e) => {
+                            for (id, clip) in ids.iter().zip(clips) {
+                                match model.embed_clips(std::slice::from_ref(clip)) {
+                                    Ok(mut v) => {
+                                        if let Some(v) = v.pop() {
+                                            let _ = lib.save_embedding(*id, MODEL_ID, &v);
+                                            out.push((*id, v));
+                                        }
+                                    }
+                                    Err(e) if unhearable(&e) => {
+                                        let _ =
+                                            lib.save_embedding(*id, MODEL_ID, &[0.0; clap::DIM]);
+                                    }
+                                    Err(e) => failed = Some(e),
+                                }
                             }
                         }
                         Err(e) => failed = Some(e),
@@ -784,4 +822,22 @@ fn run_classifier(lib: &Library, models: &mut Models) -> anyhow::Result<usize> {
         labelled += guesses.len();
     }
     Ok(labelled)
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_item_does_not_stop_the_others() {
+        let items: Vec<u32> = (0..20).collect();
+        let out = parallel_map(&items, 4, |&i| {
+            assert!(i != 7, "broken file");
+            i * 2
+        });
+        assert_eq!(out.len(), 20);
+        assert_eq!(out[7], None);
+        assert_eq!(out[8], Some(16));
+        assert_eq!(out.iter().flatten().count(), 19);
+    }
 }

@@ -191,6 +191,13 @@ fn decode_with(
             _ => buf.insert(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)),
         };
         sb.copy_interleaved_ref(decoded);
+        // A damaged float file can hold NaN or infinity. Left in, it breaks
+        // resampling and the AI model further on, so it plays as silence.
+        for x in sb.samples_mut() {
+            if !x.is_finite() {
+                *x = 0.0;
+            }
+        }
         let inter = sb.samples();
         if inter.is_empty() {
             continue;
@@ -345,5 +352,31 @@ mod tests {
         assert_eq!(a.samples.len(), 48000);
         assert_eq!(decode_mono(&p, Some(0.123)).unwrap().samples.len(), 5904);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn damaged_float_samples_become_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("broken.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 44100,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut w = hound::WavWriter::create(&p, spec).unwrap();
+        for i in 0..44100 {
+            let s = match i % 1000 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                _ => 0.25,
+            };
+            w.write_sample(s).unwrap();
+        }
+        w.finalize().unwrap();
+        // Before, resampling this file to 48 kHz panicked inside rubato.
+        let a = load_mono_at(&p, 48_000, None).unwrap();
+        assert!(!a.samples.is_empty());
+        assert!(a.samples.iter().all(|x| x.is_finite()));
     }
 }

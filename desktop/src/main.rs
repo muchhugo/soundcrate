@@ -1349,9 +1349,11 @@ impl Browser {
         let (semis, ratio) = adjust.unwrap_or((0.0, 1.0));
         let path = row.path.clone();
         let out = prepared_path(
-            &row,
+            &engine::data_dir(),
+            (row.id, &row.path, &row.name),
             adjust.is_some().then(|| self.project_label()),
-            section.is_some(),
+            adjust,
+            section,
         );
         let task = cx.background_spawn(async move {
             let mut audio: PlanarAudio = audio::decode_planar(&path)?;
@@ -1978,12 +1980,38 @@ impl Browser {
         self.select(id, true, cx);
     }
 
-    pub(crate) fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
-        self.step(-1, cx);
+    pub(crate) fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
+        self.arrow(-1, window, cx);
     }
 
-    pub(crate) fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
-        self.step(1, cx);
+    pub(crate) fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
+        self.arrow(1, window, cx);
+    }
+
+    /// The arrows walk the list from the search box too, as in Splice. They
+    /// take the focus out of the box, so Space, F and S then play,
+    /// favourite and find similar instead of typing. In any other field
+    /// (BPM, a collection's name) the arrows stay with the field.
+    fn arrow(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let focused =
+            |input: &Entity<TextInput>| input.read(cx).focus_handle(cx).is_focused(window);
+        let other_field = [
+            &self.bpm_input,
+            &self.bpm_exact_input,
+            &self.bpm_from_input,
+            &self.bpm_to_input,
+        ]
+        .into_iter()
+        .chain(self.collection_input.as_ref())
+        .any(focused);
+        if other_field {
+            cx.propagate();
+            return;
+        }
+        if focused(&self.search) {
+            window.focus(&self.focus, cx);
+        }
+        self.step(delta, cx);
     }
 
     pub(crate) fn play_pause(&mut self, _: &PlayPause, _: &mut Window, cx: &mut Context<Self>) {
@@ -2095,29 +2123,48 @@ fn file_label(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Where a prepared version is written: a temporary folder, with a name that
-/// says what changed, since the DAW shows that name.
-fn prepared_path(row: &Row, project: Option<String>, section: bool) -> PathBuf {
-    let mut name = row.name.clone();
+/// Where a prepared version is written: the app's data folder, which the
+/// system doesn't clear, so a clip dragged into a project keeps its audio.
+/// The name says what changed, since the DAW shows it. A short code from the
+/// sample and the change keeps two versions from ever sharing a file: a
+/// "Kick 01" from another pack, or another cut of the same loop, gets its own.
+fn prepared_path(
+    data: &Path,
+    (id, path, name): (i64, &Path, &str),
+    project: Option<String>,
+    adjust: Option<(f32, f32)>,
+    section: Option<(f32, f32)>,
+) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut name = name.to_string();
     if let Some(p) = project.filter(|p| !p.is_empty()) {
         name.push_str(&format!(" ({p})"));
     }
-    if section {
+    if section.is_some() {
         name.push_str(" (cut)");
     }
     let name: String = name
         .chars()
         .map(|c| {
-            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
                 '_'
             } else {
                 c
             }
         })
         .collect();
-    std::env::temp_dir()
-        .join("Soundcrate")
-        .join(format!("{name}.wav"))
+    let key = format!(
+        "{}|{}|{:?}|{:?}",
+        id,
+        path.display(),
+        adjust.map(|(a, b)| (a.to_bits(), b.to_bits())),
+        section.map(|(a, b)| (a.to_bits(), b.to_bits())),
+    );
+    let code: String = Sha256::digest(key.as_bytes())[..3]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    data.join("Prepared").join(format!("{name} {code}.wav"))
 }
 
 fn bind_keys(cx: &mut App) {
@@ -2268,5 +2315,36 @@ mod mini_wave_tests {
         let mut peaks = vec![(0.0, 0.0); 128];
         peaks[80] = (-0.9, 0.2);
         assert_eq!(mini_wave_peaks(&peaks)[40], 0.9);
+    }
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_versions_never_share_a_file() {
+        let data = Path::new("/data");
+        let a = Path::new("/lib/Pack A/Kick 01.wav");
+        let b = Path::new("/lib/Pack B/Kick 01.wav");
+        let key = Some((2.0, 1.0));
+        let first = prepared_path(data, (1, a, "Kick 01"), Some("Am".into()), key, None);
+        // Same name in another pack, same project key.
+        let other = prepared_path(data, (2, b, "Kick 01"), Some("Am".into()), key, None);
+        assert_ne!(first, other);
+        // Two different cuts of one loop.
+        let cut1 = prepared_path(data, (1, a, "Kick 01"), None, None, Some((0.0, 0.5)));
+        let cut2 = prepared_path(data, (1, a, "Kick 01"), None, None, Some((0.5, 1.0)));
+        assert_ne!(cut1, cut2);
+        // The same version keeps its file, and it lives with the app's data,
+        // not in a temporary folder the system empties.
+        assert_eq!(
+            first,
+            prepared_path(data, (1, a, "Kick 01"), Some("Am".into()), key, None)
+        );
+        assert!(first.starts_with("/data/Prepared"));
+        let name = first.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("Kick 01 (Am) "), "{name}");
+        assert!(name.ends_with(".wav"));
     }
 }

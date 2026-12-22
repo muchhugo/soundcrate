@@ -55,8 +55,21 @@ fn parse_files(spec: &str) -> Option<Vec<ModelFile>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Slowest connection the download still waits for, in bytes a second. The
+/// time allowed for a file grows with its size, so a slow line isn't cut off
+/// half way through the 500 MB text model.
+const SLOWEST_RATE: u64 = 32 * 1024;
+/// Times a file's download is tried before giving up. Each try goes on from
+/// where the last one stopped.
+const TRIES: u32 = 5;
+
 /// Downloads every file that isn't already in `dir` with the right SHA-256.
 /// `progress` gets bytes done and bytes in total, a few times a second.
+///
+/// A file arrives as `<name>.part` first. A broken connection, a timeout or
+/// closing the app keeps what arrived, and the next try asks only for the
+/// rest. The finished file replaces the real one only once its SHA-256 is
+/// right.
 pub fn download(
     url: &str,
     files: &[ModelFile],
@@ -69,12 +82,6 @@ pub fn download(
         .try_fold(0u64, |sum, f| sum.checked_add(f.size))
         .context("model file sizes are too large")?;
     let mut done = 0u64;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_body(Some(Duration::from_secs(120)))
-        .build()
-        .into();
-    let mut last = Instant::now();
     for f in files {
         let dest = dir.join(&f.name);
         if matches_file(&dest, f) {
@@ -82,42 +89,120 @@ pub fn download(
             progress(done, total);
             continue;
         }
-        {
-            let resp = agent
-                .get(&format!("{url}/{}", f.name))
-                .call()
-                .with_context(|| format!("can't download {}", f.name))?;
-            let mut body = resp.into_body().into_with_config().limit(f.size).reader();
-            let mut out = tempfile::NamedTempFile::new_in(dir)?;
-            let mut hasher = Sha256::new();
-            let mut buf = vec![0u8; 1 << 20];
-            let mut got = 0u64;
-            loop {
-                let n = body
-                    .read(&mut buf)
-                    .map_err(|_| anyhow::anyhow!("{} didn't arrive as expected", f.name))?;
-                if n == 0 {
-                    break;
+        let part = dir.join(format!("{}.part", f.name));
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match fetch(&format!("{url}/{}", f.name), f, &part, &mut |got| {
+                progress(done + got, total)
+            }) {
+                Ok(()) => break,
+                Err(e) if tries < TRIES && !matches!(e, Fetch::Wrong) => {
+                    std::thread::sleep(Duration::from_secs(u64::from(tries)));
                 }
-                hasher.update(&buf[..n]);
-                out.write_all(&buf[..n])?;
-                got += n as u64;
-                if last.elapsed() > Duration::from_millis(250) {
-                    last = Instant::now();
-                    progress(done + got, total);
+                Err(Fetch::Wrong) => {
+                    let _ = fs::remove_file(&part);
+                    bail!("{} didn't arrive as expected", f.name);
+                }
+                Err(Fetch::Failed(e)) => {
+                    return Err(e).with_context(|| format!("can't download {}", f.name));
                 }
             }
-            out.as_file().sync_all()?;
-            if got != f.size || hex(&hasher.finalize()) != f.sha256 {
-                bail!("{} didn't arrive as expected", f.name);
-            }
-            out.persist(&dest)
-                .with_context(|| format!("saving {}", f.name))?;
         }
+        persist_part(&part, &dest).with_context(|| format!("saving {}", f.name))?;
         done += f.size;
         progress(done, total);
     }
     Ok(())
+}
+
+enum Fetch {
+    /// The network failed; trying again may help.
+    Failed(anyhow::Error),
+    /// The whole file arrived and it isn't the one expected.
+    Wrong,
+}
+
+impl<E: Into<anyhow::Error>> From<E> for Fetch {
+    fn from(e: E) -> Self {
+        Fetch::Failed(e.into())
+    }
+}
+
+/// One try at getting `f` into `part`, going on from what's already there.
+fn fetch(
+    url: &str,
+    f: &ModelFile,
+    part: &Path,
+    progress: &mut dyn FnMut(u64),
+) -> Result<(), Fetch> {
+    let mut have = fs::symlink_metadata(part)
+        .ok()
+        .filter(|m| m.is_file())
+        .map_or(0, |m| m.len());
+    if have > f.size {
+        fs::remove_file(part)?;
+        have = 0;
+    }
+    if have < f.size {
+        let rest = f.size - have;
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_recv_body(Some(Duration::from_secs(120 + rest / SLOWEST_RATE)))
+            .build()
+            .into();
+        let mut req = agent.get(url);
+        if have > 0 {
+            req = req.header("Range", format!("bytes={have}-"));
+        }
+        let resp = req.call()?;
+        let mut out = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(part)?;
+        if have > 0 && resp.status() != 206 {
+            // The server sent the whole file again: start over.
+            out.set_len(0)?;
+            have = 0;
+        }
+        let mut body = resp
+            .into_body()
+            .into_with_config()
+            .limit(f.size - have)
+            .reader();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut last = Instant::now();
+        loop {
+            let n = body.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            have += n as u64;
+            if last.elapsed() > Duration::from_millis(250) {
+                last = Instant::now();
+                progress(have);
+            }
+        }
+        out.sync_all()?;
+        if have < f.size {
+            return Err(Fetch::Failed(anyhow::anyhow!(
+                "the connection closed early"
+            )));
+        }
+    }
+    progress(have);
+    if file_sha256(part)? != f.sha256 {
+        return Err(Fetch::Wrong);
+    }
+    Ok(())
+}
+
+/// Moves a checked `.part` file into place.
+fn persist_part(part: &Path, dest: &Path) -> std::io::Result<()> {
+    // Replaces an old, wrong copy on every system.
+    fs::rename(part, dest)
 }
 
 /// Verifies a release-managed file before ONNX Runtime can load it.
@@ -213,5 +298,90 @@ mod tests {
         // No network needed: the file is already there and right.
         download("http://127.0.0.1:9", &files, &dir, |_, _| {}).unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Serves `body` to each connection. The first answer stops half way, as
+    /// a dropped Wi-Fi does; later ones honour `Range`.
+    fn flaky_server(body: Vec<u8>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (i, conn) in listener.incoming().enumerate() {
+                let mut conn = conn.unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut from = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(r) = lower.strip_prefix("range: bytes=") {
+                        from = r.trim().trim_end_matches('-').parse().unwrap();
+                    }
+                }
+                log.lock().unwrap().push(format!("from {from}"));
+                let rest = &body[from..];
+                let head = if from > 0 {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\nConnection: close\r\n\r\n",
+                        rest.len(),
+                        body.len() - 1,
+                        body.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        rest.len()
+                    )
+                };
+                conn.write_all(head.as_bytes()).unwrap();
+                let send = if i == 0 {
+                    &rest[..rest.len() / 2]
+                } else {
+                    rest
+                };
+                conn.write_all(send).unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    #[test]
+    fn goes_on_after_a_dropped_connection() {
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut hasher = Sha256::new();
+        hasher.update(&body);
+        let files = vec![ModelFile {
+            name: "clap_audio.onnx".into(),
+            sha256: hex(&hasher.finalize()),
+            size: body.len() as u64,
+        }];
+        let (url, seen) = flaky_server(body.clone());
+        let dir = tempfile::tempdir().unwrap();
+        download(&url, &files, dir.path(), |_, _| {}).unwrap();
+        assert_eq!(fs::read(dir.path().join("clap_audio.onnx")).unwrap(), body);
+        assert!(!dir.path().join("clap_audio.onnx.part").exists());
+        // The second request asked only for the half that was missing.
+        assert_eq!(*seen.lock().unwrap(), ["from 0", "from 150000"]);
+    }
+
+    #[test]
+    fn throws_away_a_wrong_file() {
+        let body = vec![1u8; 1000];
+        let files = vec![ModelFile {
+            name: "tokenizer.json".into(),
+            sha256: SHA.into(),
+            size: body.len() as u64,
+        }];
+        let (url, _) = flaky_server(body);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(download(&url, &files, dir.path(), |_, _| {}).is_err());
+        assert!(!dir.path().join("tokenizer.json").exists());
+        assert!(!dir.path().join("tokenizer.json.part").exists());
     }
 }

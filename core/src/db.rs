@@ -489,14 +489,7 @@ impl Library {
         let tx = self.conn.transaction()?;
         let mut batch = ScanBatch::default();
         for f in new {
-            let old: Option<i64> = tx
-                .query_row(
-                    "SELECT id FROM files WHERE missing = 1 AND fingerprint = ?1 AND fingerprint <> '' AND size = ?2 LIMIT 1",
-                    params![f.fingerprint, f.size],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(id) = old {
+            if let Some(id) = moved_from(&tx, &f.fingerprint, f.size, &f.rel_path)? {
                 move_file(&tx, id, root, root_name, &f.rel_path, f.mtime)?;
                 batch.moved_ids.push(id);
             } else {
@@ -620,14 +613,9 @@ impl Library {
                     [new_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )?;
-                let old: Option<i64> = tx
-                    .query_row(
-                        "SELECT id FROM files WHERE missing = 1 AND fingerprint = ?1 AND fingerprint <> '' AND size = ?2 LIMIT 1",
-                        params![fp, size],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let Some(old) = old else { continue };
+                let Some(old) = moved_from(&tx, &fp, size, &rel)? else {
+                    continue;
+                };
                 tx.execute("DELETE FROM search WHERE rowid = ?1", [new_id])?;
                 tx.execute("DELETE FROM files WHERE id = ?1", [new_id])?;
                 move_file(&tx, old, root, root_name, &rel, mtime)?;
@@ -656,6 +644,11 @@ impl Library {
     }
 
     // ---- reading ----------------------------------------------------------
+
+    #[cfg(test)]
+    pub(crate) fn conn_for_tests(&self) -> &Connection {
+        &self.conn
+    }
 
     pub fn query(&self, q: &Query) -> Result<Vec<Row>> {
         let (mut sql, args) = Self::query_sql(q, false);
@@ -1567,6 +1560,32 @@ fn migrate(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS files_pack ON files (root_id, pack_dir);",
     )?;
     Ok(())
+}
+
+/// The hidden sample a new file is a move of, if any: one with the same size
+/// and fingerprint. A sample indexed before fingerprints read the middle of
+/// the file only has the weaker old one, so it must also have the same
+/// file name: a move keeps the name, two stems of a kit don't share it.
+fn moved_from(conn: &Connection, fp: &str, size: i64, rel: &str) -> Result<Option<i64>> {
+    if fp.is_empty() {
+        return Ok(None);
+    }
+    let old_fp = fp
+        .strip_prefix("2:")
+        .and_then(|s| s.split_once(':'))
+        .map(|(_, o)| o);
+    let (name, _, ext) = split_rel(rel);
+    Ok(conn
+        .query_row(
+            "SELECT id FROM files WHERE missing = 1 AND size = ?2 AND (
+                 fingerprint = ?1
+                 OR (?3 IS NOT NULL AND fingerprint = ?3 AND name = ?4 AND ext = ?5)
+             )
+             ORDER BY fingerprint = ?1 DESC LIMIT 1",
+            params![fp, size, old_fp, name, ext],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 fn split_rel(rel: &str) -> (String, String, String) {

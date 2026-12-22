@@ -339,20 +339,36 @@ fn warn_unobservable(path: &Path, err: &io::Error) {
     eprintln!("warning: skipping unreadable sample path {:?}: {err}", path);
 }
 
-/// A quick identity for a file's contents: its size and a hash of its first
-/// and last 32 KB. Enough to recognise a file that was moved or renamed.
+/// A quick identity for a file's contents, to recognise a file that was
+/// moved or renamed: its size and a hash of 32 KB from its start, middle and
+/// end. Reading three small pieces keeps a rescan of a big library fast.
+///
+/// It is written as `2:<this>:<old>`. The old identity hashed only the start
+/// and the end, and missed the end of files between 32 and 64 KB, so two
+/// stems of one kit with silent edges looked like the same file. It is kept
+/// only to recognise samples indexed before the change.
 pub fn fingerprint(path: &Path, size: i64) -> Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     const CHUNK: u64 = 32 * 1024;
-    let mut f = std::fs::File::open(path)?;
-    let mut buf = Vec::with_capacity(2 * CHUNK as usize);
-    (&mut f).take(CHUNK).read_to_end(&mut buf)?;
     let size_u = size.max(0) as u64;
-    if size_u > 2 * CHUNK {
-        f.seek(SeekFrom::Start(size_u - CHUNK))?;
-        f.take(CHUNK).read_to_end(&mut buf)?;
+    let mut f = std::fs::File::open(path)?;
+    let mut head = Vec::with_capacity(CHUNK as usize);
+    (&mut f).take(CHUNK).read_to_end(&mut head)?;
+    let mut middle = Vec::new();
+    if size_u > 3 * CHUNK {
+        f.seek(SeekFrom::Start(size_u / 2 - CHUNK / 2))?;
+        (&mut f).take(CHUNK).read_to_end(&mut middle)?;
     }
-    Ok(format!("{:016x}", fnv1a(&buf) ^ size_u.rotate_left(32)))
+    let mut tail = Vec::new();
+    if size_u > CHUNK {
+        f.seek(SeekFrom::Start((size_u - CHUNK).max(CHUNK)))?;
+        (&mut f).take(CHUNK).read_to_end(&mut tail)?;
+    }
+    let salt = size_u.rotate_left(32);
+    let new = fnv1a(&[&head[..], &middle, &tail].concat()) ^ salt ^ 0x2;
+    let old_tail: &[u8] = if size_u > 2 * CHUNK { &tail } else { &[] };
+    let old = fnv1a(&[&head[..], old_tail].concat()) ^ salt;
+    Ok(format!("2:{new:016x}:{old:016x}"))
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -590,5 +606,73 @@ mod tests {
         assert_eq!((r.found, r.added), (BATCH * 2 + 10, BATCH * 2 + 10));
         assert_eq!(seen_mid_scan, vec![(BATCH, BATCH), (BATCH * 2, BATCH * 2)]);
         assert_eq!(last.added, BATCH * 2 + 10);
+    }
+
+    /// Two stems of one kit: same length, silent start and end, different
+    /// sound in the middle. Deleting one and adding the other must not pass
+    /// on its favourite, collections or analysis.
+    #[test]
+    fn a_different_file_of_the_same_size_is_not_a_move() {
+        fn stem(seed: u8) -> Vec<u8> {
+            let mut b = vec![0u8; 200 * 1024];
+            for (i, x) in b[60 * 1024..140 * 1024].iter_mut().enumerate() {
+                *x = (i as u8).wrapping_mul(seed);
+            }
+            b
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let kit = dir.path().join("Kit");
+        std::fs::create_dir_all(&kit).unwrap();
+        std::fs::write(kit.join("Bass Stem.wav"), stem(3)).unwrap();
+        // 50 KB: before, only its first 32 KB counted.
+        let mut short = vec![0u8; 50 * 1024];
+        short[40 * 1024] = 1;
+        std::fs::write(kit.join("Hit.wav"), &short).unwrap();
+        let mut lib = Library::in_memory().unwrap();
+        let root = lib.add_root(dir.path()).unwrap();
+        scan_root(&mut lib, root, &mut |_| {}).unwrap();
+        for row in lib.query(&Query::default()).unwrap() {
+            lib.set_favorite(row.id, true).unwrap();
+        }
+
+        std::fs::remove_file(kit.join("Bass Stem.wav")).unwrap();
+        std::fs::write(kit.join("Keys Stem.wav"), stem(5)).unwrap();
+        std::fs::remove_file(kit.join("Hit.wav")).unwrap();
+        short[40 * 1024] = 2;
+        std::fs::write(kit.join("Other Hit.wav"), &short).unwrap();
+        let r = scan_root(&mut lib, root, &mut |_| {}).unwrap();
+        assert_eq!(r.moved, 0);
+        let rows = lib.query(&Query::default()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| !r.favorite), "{rows:?}");
+    }
+
+    /// A sample indexed with the old, weaker fingerprint is still followed
+    /// when it moves, as long as its file name stays.
+    #[test]
+    fn old_fingerprints_still_follow_a_moved_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A");
+        std::fs::create_dir_all(&a).unwrap();
+        let bytes: Vec<u8> = (0..100_000u32).map(|i| (i % 253) as u8).collect();
+        std::fs::write(a.join("Kick 1.wav"), &bytes).unwrap();
+        let mut lib = Library::in_memory().unwrap();
+        let root = lib.add_root(dir.path()).unwrap();
+        scan_root(&mut lib, root, &mut |_| {}).unwrap();
+        let id = lib.query(&Query::default()).unwrap()[0].id;
+        lib.set_favorite(id, true).unwrap();
+        // Make the stored fingerprint look like one written before.
+        let fp = fingerprint(&a.join("Kick 1.wav"), bytes.len() as i64).unwrap();
+        let old = fp.rsplit(':').next().unwrap().to_string();
+        lib.conn_for_tests()
+            .execute("UPDATE files SET fingerprint = ?1", [old])
+            .unwrap();
+
+        let b = dir.path().join("B");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::rename(a.join("Kick 1.wav"), b.join("Kick 1.wav")).unwrap();
+        let r = scan_root(&mut lib, root, &mut |_| {}).unwrap();
+        assert_eq!(r.moved, 1);
+        assert!(lib.row(id).unwrap().unwrap().favorite);
     }
 }
