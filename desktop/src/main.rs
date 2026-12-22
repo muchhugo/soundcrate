@@ -58,6 +58,8 @@ const STATUS_SHOWN: Duration = Duration::from_secs(6);
 const SEEK_STEP: f32 = 2.0;
 /// How many rows Page Up and Page Down move.
 const PAGE_ROWS: usize = 10;
+/// How long the search waits after a keystroke before it reads the list.
+const SEARCH_PAUSE: Duration = Duration::from_millis(150);
 const SIMILAR_RESULTS: usize = 300;
 
 actions!(
@@ -323,6 +325,8 @@ pub struct Browser {
     pub scanning: Option<(i64, soundcrate_core::scan::ScanProgress)>,
     last_reload: Instant,
     reload_pending: bool,
+    /// Counts keystrokes in the search box, so only the last one searches.
+    typing: u64,
     /// Where each sample is in `rows`, by id.
     row_pos: HashMap<i64, usize>,
     /// The sidebar and the counts are read in the background, at most every
@@ -335,6 +339,9 @@ pub struct Browser {
     /// Vectors that arrived while the index was being read elsewhere; they
     /// go in once it is free, so the whole index isn't copied for them.
     vector_backlog: Vec<(i64, Vec<f32>)>,
+    /// The index is being built from the library in the background; new
+    /// vectors wait for it.
+    index_loading: bool,
     /// A sample whose similar sounds were asked for before the AI heard it.
     pub hearing: Option<(i64, String)>,
     /// Where to jump once the sample being prepared starts playing.
@@ -522,6 +529,7 @@ impl Browser {
             scanning: None,
             last_reload: Instant::now(),
             reload_pending: false,
+            typing: 0,
             row_pos: HashMap::new(),
             sidebar_pending: false,
             sidebar_busy: false,
@@ -529,6 +537,7 @@ impl Browser {
             stats_busy: false,
             last_stats: Instant::now(),
             vector_backlog: Vec::new(),
+            index_loading: false,
             hearing: None,
             seek_after: None,
             analysis_fast,
@@ -683,10 +692,20 @@ impl Browser {
         }
         // A list being ranked holds the index; copying all of it for a few
         // new vectors would stall the window, so they wait their turn.
-        if !self.vector_backlog.is_empty() && Arc::strong_count(&self.index) == 1 {
+        if !self.vector_backlog.is_empty()
+            && !self.index_loading
+            && Arc::strong_count(&self.index) == 1
+        {
             let index = Arc::make_mut(&mut self.index);
             for (id, v) in self.vector_backlog.drain(..) {
-                index.insert(id, &v);
+                index.insert_deferred(id, &v);
+            }
+            // Once it has doubled, the index is built again from the
+            // library in the background, centered on the new average.
+            // Doing that here froze the window for a moment on big
+            // libraries.
+            if index.wants_recenter() {
+                self.load_index(cx);
             }
         }
         self.load_sidebar(cx);
@@ -874,6 +893,7 @@ impl Browser {
     }
 
     fn load_index(&mut self, cx: &mut Context<Self>) {
+        self.index_loading = true;
         let db = self.db_path.clone();
         let task = cx.background_spawn(async move {
             let lib = Library::open(&db).ok()?;
@@ -881,21 +901,23 @@ impl Browser {
                 .ok()
         });
         cx.spawn(async move |this, cx| {
-            if let Some(mut index) = task.await {
-                this.update(cx, |this, cx| {
+            let loaded = task.await;
+            this.update(cx, |this, cx| {
+                this.index_loading = false;
+                if let Some(mut index) = loaded {
                     // Vectors that arrived meanwhile are kept.
                     for id in this.index.ids.clone() {
                         if !index.contains(id)
                             && let Some(v) = this.index.vector(id)
                         {
-                            index.insert(id, &v);
+                            index.insert_deferred(id, &v);
                         }
                     }
                     this.index = Arc::new(index);
                     cx.notify();
-                })
-                .ok();
-            }
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -1065,7 +1087,21 @@ impl Browser {
                 if !self.phrase_mode {
                     self.query.text = text.to_string();
                     self.mode = Mode::Normal;
-                    self.reload(cx);
+                    // Wait for a pause in the typing: each search reads the
+                    // whole matching list, and a word typed fast would start
+                    // one per letter.
+                    self.typing = self.typing.wrapping_add(1);
+                    let typing = self.typing;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(SEARCH_PAUSE).await;
+                        this.update(cx, |this, cx| {
+                            if this.typing == typing {
+                                this.reload(cx);
+                            }
+                        })
+                        .ok();
+                    })
+                    .detach();
                 }
             }
             InputEvent::Submitted(text) => {
@@ -1973,7 +2009,6 @@ impl Browser {
     }
 
     pub fn remove_root(&mut self, id: i64, cx: &mut Context<Self>) {
-        let _ = self.lib.remove_root(id);
         if self.place == Place::Root(id)
             || matches!(self.place, Place::Pack { root, .. } if root == id)
         {
@@ -1981,8 +2016,38 @@ impl Browser {
             self.back.clear();
             self.forward.clear();
         }
-        self.refresh_sidebar();
-        self.reload(cx);
+        // Forgetting a big folder deletes hundreds of thousands of rows:
+        // seconds of work that must not freeze the window.
+        self.library_job(t(self.lang, "removing_folder"), cx, move |lib| {
+            lib.remove_root(id)
+        });
+    }
+
+    /// Runs a long change to the library in the background, with a word in
+    /// the status line, then shows the result.
+    fn library_job(
+        &mut self,
+        status: &'static str,
+        cx: &mut Context<Self>,
+        job: impl FnOnce(&mut Library) -> anyhow::Result<()> + Send + 'static,
+    ) {
+        self.status = status.into();
+        cx.notify();
+        let db = self.db_path.clone();
+        let task = cx.background_spawn(async move { job(&mut Library::open(&db)?) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.status = match result {
+                    Ok(()) => SharedString::default(),
+                    Err(e) => e.to_string().into(),
+                };
+                this.refresh_sidebar();
+                this.reload(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn choose_models(&mut self, cx: &mut Context<Self>) {
@@ -2080,9 +2145,9 @@ impl Browser {
     }
 
     pub fn purge_missing(&mut self, cx: &mut Context<Self>) {
-        let _ = self.lib.purge_missing();
-        self.refresh_sidebar();
-        self.reload(cx);
+        self.library_job(t(self.lang, "cleaning_up"), cx, |lib| {
+            lib.purge_missing().map(drop)
+        });
     }
 
     pub fn dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {

@@ -413,12 +413,42 @@ fn library_thread(
     }
 }
 
+/// Files that sit next to samples and never change the library: what DAWs
+/// write beside a sample dragged in (Ableton's .asd, REAPER's .reapeaks,
+/// Adobe's .pkf), the Mac's hidden files and downloads in progress. A
+/// change to one must not rescan a whole library folder.
+fn side_file(path: &Path) -> bool {
+    const SIDE: &[&str] = &[
+        "asd",
+        "reapeaks",
+        "pkf",
+        "peak",
+        "gpk",
+        "ovw",
+        "ini",
+        "tmp",
+        "part",
+        "crdownload",
+        "download",
+        "log",
+    ];
+    let hidden = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('.'));
+    let side = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SIDE.iter().any(|s| s.eq_ignore_ascii_case(e)));
+    hidden || side
+}
+
 fn make_watcher(tx: Sender<LibCmd>) -> Option<notify::RecommendedWatcher> {
     notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res {
             use notify::EventKind::*;
             if matches!(event.kind, Create(_) | Modify(_) | Remove(_)) {
-                for p in event.paths {
+                for p in event.paths.into_iter().filter(|p| !side_file(p)) {
                     let _ = tx.send(LibCmd::Changed(p));
                 }
             }
@@ -456,6 +486,9 @@ fn analysis_thread(
         }
     };
     let mut last_report = Instant::now();
+    // The queue is walked in laps by id. A lap that ends goes back to the
+    // start once, for samples that changed behind it.
+    let mut after = 0;
     loop {
         let workers = paused.workers();
         if paused.holding() {
@@ -464,13 +497,19 @@ fn analysis_thread(
             }
             continue;
         }
-        let batch = lib.pending_analysis(workers * 8).unwrap_or_default();
+        let want = workers * 8;
+        let batch = lib.pending_analysis_after(want, after).unwrap_or_default();
         if batch.is_empty() {
+            if after > 0 {
+                after = 0;
+                continue;
+            }
             if !wait(&wake, Duration::from_secs(10)) {
                 return;
             }
             continue;
         }
+        after = batch.last().map_or(0, |b| b.0);
         let results = parallel_map(&batch, workers, |(_, path)| measure(path));
         for ((id, _), r) in batch.iter().zip(results) {
             // A file that makes the decoder panic is marked unreadable, so
@@ -488,10 +527,12 @@ fn analysis_thread(
             let _ = ev.send(Event::LibraryChanged);
             last_report = Instant::now();
         }
-        if lib
-            .pending_analysis(1)
-            .map(|p| p.is_empty())
-            .unwrap_or(false)
+        // The end of a lap: tell the window and the AI once nothing is left.
+        if batch.len() < want
+            && lib
+                .pending_analysis_after(1, 0)
+                .map(|p| p.is_empty())
+                .unwrap_or(false)
         {
             let _ = ev.send(Event::LibraryChanged);
             let _ = wake_ai.send(());
@@ -606,6 +647,7 @@ fn ai_thread(
     };
     load_audio_model(&mut models, &ev, &paused);
     let mut embedded_since_classify = 0usize;
+    let mut embed_after = 0i64;
     let mut classify_requested = false;
     let mut last_classify = Instant::now() - Duration::from_secs(3600);
 
@@ -658,7 +700,19 @@ fn ai_thread(
         }
         let idle = paused.holding() || models.audio.is_none();
         if !idle {
-            let batch = lib.pending_embeddings(MODEL_ID, 8).unwrap_or_default();
+            let mut batch = lib
+                .pending_embeddings_after(MODEL_ID, 8, embed_after)
+                .unwrap_or_default();
+            if batch.is_empty() && embed_after > 0 {
+                // The end of a lap: look once more from the start.
+                embed_after = 0;
+                batch = lib
+                    .pending_embeddings_after(MODEL_ID, 8, 0)
+                    .unwrap_or_default();
+            }
+            if let Some((last, _)) = batch.last() {
+                embed_after = *last;
+            }
             if !batch.is_empty() {
                 let clips = parallel_map(&batch, 4, |(_, p)| clap::clip_for_file(p).ok());
                 let mut ok_ids = Vec::new();
@@ -923,5 +977,32 @@ mod worker_tests {
         assert_eq!(out[7], None);
         assert_eq!(out[8], Some(16));
         assert_eq!(out.iter().flatten().count(), 19);
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn files_beside_samples_do_not_rescan() {
+        for p in [
+            "Kick.wav.asd",
+            ".DS_Store",
+            "._Kick.wav",
+            "Loop.wav.reapeaks",
+            "x.tmp",
+        ] {
+            assert!(side_file(Path::new(p)), "{p}");
+        }
+        for p in [
+            "Kick.wav",
+            "Cover.jpg",
+            "Drums Vol.2",
+            "New Folder",
+            "Loop.AIFF",
+        ] {
+            assert!(!side_file(Path::new(p)), "{p}");
+        }
     }
 }

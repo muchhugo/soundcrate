@@ -833,18 +833,15 @@ impl Library {
             "kind" => "f.kind",
             _ => anyhow::bail!("unknown facet {column}"),
         };
-        let sql = format!(
-            "SELECT {col}, count(*) FROM files f JOIN roots r ON r.id = f.root_id
-             WHERE f.missing = 0 AND r.online = 1 AND {col} IS NOT NULL
-               AND (?1 IS NULL OR (f.root_id = ?1 AND f.pack_dir = ?2))
-             GROUP BY {col} ORDER BY count(*) DESC, {col}"
-        );
-        let (root, dir) = match pack {
-            Some((r, d)) => (Some(r), Some(d)),
-            None => (None, None),
+        // One pack is read through its index. Written as "no pack, or this
+        // pack" in one query, SQLite would read the whole table instead,
+        // which a page of a pack in a big library felt.
+        let mut st = self.conn.prepare(&facet_sql(col, pack.is_some()))?;
+        let map = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+        let rows = match pack {
+            Some((root, dir)) => st.query_map(rusqlite::params![root, dir], map)?,
+            None => st.query_map([], map)?,
         };
-        let mut st = self.conn.prepare(&sql)?;
-        let rows = st.query_map(rusqlite::params![root, dir], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -908,6 +905,38 @@ impl Library {
              WHERE f.missing = 0 AND r.online = 1 AND (a.file_id IS NULL OR a.version < ?1)
              ORDER BY a.file_id IS NOT NULL, f.id LIMIT ?2",
             params![ANALYSIS_VERSION, limit as i64],
+        )
+    }
+
+    /// Like [`Library::pending_analysis`], but only samples after `after`, in
+    /// id order. Walking the library this way reads each sample once a lap;
+    /// asking from the start every time read the whole done part of a big
+    /// library again for every small batch.
+    pub fn pending_analysis_after(&self, limit: usize, after: i64) -> Result<Vec<(i64, PathBuf)>> {
+        self.pending(
+            "SELECT f.id, r.path, f.rel_path FROM files f JOIN roots r ON r.id = f.root_id
+             LEFT JOIN analysis a ON a.file_id = f.id
+             WHERE f.id > ?3 AND f.missing = 0 AND r.online = 1
+               AND (a.file_id IS NULL OR a.version < ?1)
+             ORDER BY f.id LIMIT ?2",
+            params![ANALYSIS_VERSION, limit as i64, after],
+        )
+    }
+
+    /// Like [`Library::pending_embeddings`], but only samples after `after`.
+    pub fn pending_embeddings_after(
+        &self,
+        model: &str,
+        limit: usize,
+        after: i64,
+    ) -> Result<Vec<(i64, PathBuf)>> {
+        self.pending(
+            "SELECT f.id, r.path, f.rel_path FROM files f JOIN roots r ON r.id = f.root_id
+             LEFT JOIN embeddings e ON e.file_id = f.id
+             WHERE f.id > ?3 AND f.missing = 0 AND r.online = 1
+               AND (e.file_id IS NULL OR e.model <> ?1)
+             ORDER BY f.id LIMIT ?2",
+            params![model, limit as i64, after],
         )
     }
 
@@ -1644,6 +1673,19 @@ fn moved_from(conn: &Connection, fp: &str, size: i64, rel: &str) -> Result<Optio
             |r| r.get(0),
         )
         .optional()?)
+}
+
+fn facet_sql(col: &str, in_pack: bool) -> String {
+    let in_pack = if in_pack {
+        "AND f.root_id = ?1 AND f.pack_dir = ?2"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT {col}, count(*) FROM files f JOIN roots r ON r.id = f.root_id
+         WHERE f.missing = 0 AND r.online = 1 AND {col} IS NOT NULL {in_pack}
+         GROUP BY {col} ORDER BY count(*) DESC, {col}"
+    )
 }
 
 fn split_rel(rel: &str) -> (String, String, String) {
@@ -2541,5 +2583,73 @@ mod tests {
         lib.set_root_online(off, false).unwrap();
         let s = lib.stats().unwrap();
         assert_eq!((s.files, s.analyzed), (1, 1));
+    }
+
+    #[test]
+    fn a_pack_page_reads_through_the_pack_index() {
+        let (lib, root) = lib_with(&[("Trap Pack/Kick.wav", "a")]);
+        let plan: Vec<String> = lib
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", facet_sql("f.kind", true)))
+            .unwrap()
+            .query_map(rusqlite::params![root, "Trap Pack"], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(plan.iter().any(|p| p.contains("files_pack")), "{plan:?}");
+        assert_eq!(
+            lib.facet_in("instrument", Some((root, "Trap Pack")))
+                .unwrap(),
+            [("kick".to_string(), 1)]
+        );
+    }
+
+    #[test]
+    fn the_queues_walk_on_from_where_they_stopped() {
+        let (lib, _) = lib_with(&[("a.wav", "a"), ("b.wav", "b"), ("c.wav", "c")]);
+        let ids: Vec<i64> = lib
+            .pending_analysis_after(10, 0)
+            .unwrap()
+            .iter()
+            .map(|p| p.0)
+            .collect();
+        assert_eq!(ids.len(), 3);
+        let next = lib.pending_analysis_after(10, ids[0]).unwrap();
+        assert_eq!(next.iter().map(|p| p.0).collect::<Vec<_>>(), ids[1..]);
+        lib.save_analysis(ids[1], &analysis(false, None), &[])
+            .unwrap();
+        let rest = lib.pending_analysis_after(10, ids[0]).unwrap();
+        assert_eq!(rest.iter().map(|p| p.0).collect::<Vec<_>>(), [ids[2]]);
+        assert!(lib.pending_analysis_after(10, ids[2]).unwrap().is_empty());
+        let e = lib.pending_embeddings_after("m", 2, ids[0]).unwrap();
+        assert_eq!(e.iter().map(|p| p.0).collect::<Vec<_>>(), ids[1..]);
+    }
+
+    /// Done samples before the cursor are not read again: the plan walks the
+    /// files table by id from the cursor.
+    #[test]
+    fn the_queue_reads_from_the_cursor() {
+        let (lib, _) = lib_with(&[("a.wav", "a")]);
+        let plan: Vec<String> = lib
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT f.id FROM files f JOIN roots r ON r.id = f.root_id
+                 LEFT JOIN analysis a ON a.file_id = f.id
+                 WHERE f.id > ?1 AND f.missing = 0 AND r.online = 1
+                   AND (a.file_id IS NULL OR a.version < 1) ORDER BY f.id LIMIT 8",
+            )
+            .unwrap()
+            .query_map([0], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|p| p.contains("INTEGER PRIMARY KEY (rowid>?)")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|p| p.contains("TEMP B-TREE")), "{plan:?}");
     }
 }

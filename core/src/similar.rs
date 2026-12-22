@@ -178,6 +178,16 @@ impl VectorIndex {
     }
 
     pub fn insert(&mut self, id: i64, v: &[f32]) {
+        self.insert_deferred(id, v);
+        if self.wants_recenter() {
+            self.recenter();
+        }
+    }
+
+    /// Adds or replaces one vector, leaving the centering for later: with a
+    /// big index, centering again stores every vector anew, so the caller
+    /// can do it away from the window by building the index again.
+    pub fn insert_deferred(&mut self, id: i64, v: &[f32]) {
         assert_eq!(v.len(), self.dim);
         if self.sum.len() != self.dim {
             self.sum = vec![0.0; self.dim];
@@ -211,9 +221,11 @@ impl VectorIndex {
             }
             self.count += 1;
         }
-        if self.count >= RECENTER_FROM && self.count >= self.centered_at * 2 {
-            self.recenter();
-        }
+    }
+
+    /// The index has doubled since it was last centered.
+    pub fn wants_recenter(&self) -> bool {
+        self.count >= RECENTER_FROM && self.count >= self.centered_at * 2
     }
 
     /// Takes the current average of every vector in as the new centre, and
@@ -640,5 +652,20 @@ mod tests {
         ];
         let g = zero_shot(&ix, &labels, &[4, 8]);
         assert_eq!((g[0].label.as_str(), g[1].label.as_str()), ("kick", "hat"));
+    }
+
+    #[test]
+    fn deferred_inserts_wait_for_the_caller_to_center() {
+        let mut index = VectorIndex::new(2, vec![], vec![]);
+        for i in 0..20 {
+            index.insert_deferred(i, &[1.0 + i as f32, 0.5]);
+        }
+        assert!(index.wants_recenter());
+        assert_eq!(index.len(), 20);
+        // Building again from the same vectors centers it.
+        let ids = index.ids.clone();
+        let data: Vec<f32> = ids.iter().flat_map(|&i| index.vector(i).unwrap()).collect();
+        let rebuilt = VectorIndex::new(2, ids, data);
+        assert!(!rebuilt.wants_recenter());
     }
 }

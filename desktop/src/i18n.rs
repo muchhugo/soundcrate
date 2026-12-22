@@ -621,6 +621,18 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
         "Esta carpeta contiene una que ya está en la biblioteca:",
     ),
     (
+        "removing_folder",
+        "Tirando a pasta da biblioteca…",
+        "Removing the folder from the library…",
+        "Quitando la carpeta de la biblioteca…",
+    ),
+    (
+        "cleaning_up",
+        "Limpando samples que sumiram…",
+        "Clearing samples that are gone…",
+        "Limpiando samples que ya no están…",
+    ),
+    (
         "looking",
         "Procurando samples",
         "Looking for samples",
