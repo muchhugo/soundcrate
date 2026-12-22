@@ -71,6 +71,14 @@ const NARROW_W: f32 = 1180.0;
 const PAGE_X: f32 = 24.0;
 /// Width of a pack's cover card, with the gap after it.
 const PACK_CARD_W: f32 = 192.0;
+/// Space between two pack cards in a line.
+const PACK_GAP: f32 = 16.0;
+
+/// The width of each card when `cols` of them share `room`, with the gaps.
+fn pack_card_width(room: f32, cols: usize) -> f32 {
+    let cols = cols.max(1) as f32;
+    ((room - PACK_GAP * (cols - 1.0)) / cols).max(PACK_CARD_W - PACK_GAP)
+}
 
 /// BPM ranges the filter panel offers as shortcuts.
 const BPMS: [(f32, f32); 4] = [(60.0, 90.0), (90.0, 110.0), (110.0, 130.0), (130.0, 150.0)];
@@ -481,17 +489,30 @@ fn size_text(lang: Lang, bytes: u64) -> String {
 }
 
 /// A position in a sound as minutes and seconds.
-fn clock(secs: f32) -> String {
+/// A time in the player. Next to a sound shorter than ten seconds, whole
+/// seconds say nothing ("0:00 to 0:00"), so tenths are shown instead.
+fn clock(lang: Lang, secs: f32, total: f32) -> String {
+    if total < 10.0 {
+        return decimal(lang, format!("{:.1} s", secs.max(0.0)));
+    }
     let s = secs.max(0.0).round() as u32;
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-fn duration_text(secs: Option<f32>) -> String {
+fn duration_text(lang: Lang, secs: Option<f32>) -> String {
     match secs {
         Some(s) if s >= 60.0 => format!("{}:{:02}", (s / 60.0) as u32, (s % 60.0) as u32),
         Some(s) if s >= 10.0 => format!("{s:.0} s"),
-        Some(s) => format!("{s:.1} s"),
+        Some(s) => decimal(lang, format!("{s:.1} s")),
         None => String::new(),
+    }
+}
+
+/// Portuguese and Spanish write 5,6 where English writes 5.6.
+fn decimal(lang: Lang, text: String) -> String {
+    match lang {
+        Lang::En => text,
+        Lang::Pt | Lang::Es => text.replace('.', ","),
     }
 }
 
@@ -2167,7 +2188,7 @@ impl Browser {
                     .w(px(52.0))
                     .text_xs()
                     .text_color(rgb(DIM()))
-                    .child(duration_text(row.duration)),
+                    .child(duration_text(lang, row.duration)),
             )
             .child(
                 div()
@@ -2497,9 +2518,11 @@ impl Browser {
                 .child(t(self.lang, "no_packs"))
                 .into_any_element();
         }
-        let cols = ((width - 2.0 * (PAGE_X - 8.0)) / PACK_CARD_W)
-            .floor()
-            .max(1.0) as usize;
+        let room = width - 2.0 * (PAGE_X - 8.0);
+        let cols = (room / PACK_CARD_W).floor().max(1.0) as usize;
+        // The cards share the whole width, so no empty strip is left on
+        // the right of the grid.
+        let card_w = pack_card_width(room, cols);
         let lines = packs.len().div_ceil(cols);
         uniform_list(
             "packs-grid",
@@ -2510,7 +2533,7 @@ impl Browser {
                     .map(|line| {
                         let mut row = div().flex().gap_4().px(px(PAGE_X - 8.0)).pb_4();
                         for &pi in packs.iter().skip(line * cols).take(cols) {
-                            row = row.child(this.pack_card(pi, cx));
+                            row = row.child(this.pack_card(pi, card_w, cx));
                         }
                         row.into_any_element()
                     })
@@ -2522,13 +2545,13 @@ impl Browser {
         .into_any_element()
     }
 
-    fn pack_card(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn pack_card(&self, i: usize, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.lang;
         let p = &self.packs[i];
         let (root, rel) = (p.root_id, p.rel.clone());
         div()
             .id(("pack", i))
-            .w(px(176.0))
+            .w(px(width))
             .p_2()
             .rounded(px(4.0))
             .flex()
@@ -2536,7 +2559,7 @@ impl Browser {
             .gap_1()
             .cursor_pointer()
             .hover(|s| s.bg(rgb(ROW_HOVER())))
-            .child(self.cover(p.root_id, &p.rel, 160.0))
+            .child(self.cover(p.root_id, &p.rel, width - 16.0))
             .child(
                 div()
                     .pt_1()
@@ -2811,10 +2834,10 @@ impl Browser {
         let time = |secs: Option<f32>| {
             div()
                 .flex_none()
-                .w(px(34.0))
+                .w(px(40.0))
                 .text_xs()
                 .text_color(rgb(FAINT()))
-                .children(secs.map(clock))
+                .children(secs.zip(total).map(|(s, t)| clock(lang, s, t)))
         };
         let wave = div()
             .flex_1()
@@ -3901,4 +3924,31 @@ fn download_line(lang: Lang, what: &str, done: u64, total: u64) -> String {
         done / MB,
         total / MB
     )
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn times_read_the_way_each_language_writes_them() {
+        assert_eq!(duration_text(Lang::Pt, Some(5.6)), "5,6 s");
+        assert_eq!(duration_text(Lang::Es, Some(0.4)), "0,4 s");
+        assert_eq!(duration_text(Lang::En, Some(5.6)), "5.6 s");
+        assert_eq!(duration_text(Lang::Pt, Some(75.0)), "1:15");
+        // A short sound shows tenths in the player, a long one minutes.
+        assert_eq!(clock(Lang::Pt, 0.0, 0.4), "0,0 s");
+        assert_eq!(clock(Lang::Pt, 0.4, 0.4), "0,4 s");
+        assert_eq!(clock(Lang::En, 75.0, 120.0), "1:15");
+    }
+
+    #[test]
+    fn pack_cards_fill_the_line() {
+        let room = 1000.0;
+        let cols = (room / PACK_CARD_W).floor() as usize;
+        let w = pack_card_width(room, cols);
+        // The cards and the gaps between them take the whole line.
+        let used = cols as f32 * w + PACK_GAP * (cols as f32 - 1.0);
+        assert!((used - room).abs() < 0.5, "{used}");
+    }
 }
