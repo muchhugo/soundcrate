@@ -104,16 +104,25 @@ impl Browser {
         }
     }
 
+    /// The file of a sample shown in the list or the player.
+    fn path_of(&self, id: i64) -> Option<std::path::PathBuf> {
+        self.rows
+            .iter()
+            .chain(self.player_row.as_ref())
+            .find(|r| r.id == id)
+            .map(|r| r.path.clone())
+    }
+
     pub fn reveal(&mut self, id: i64, cx: &mut Context<Self>) {
-        if let Some(row) = self.rows.iter().find(|r| r.id == id) {
-            cx.reveal_path(&row.path);
+        if let Some(path) = self.path_of(id) {
+            cx.reveal_path(&path);
         }
         self.close_row_menu(cx);
     }
 
     pub fn copy_path(&mut self, id: i64, cx: &mut Context<Self>) {
-        if let Some(row) = self.rows.iter().find(|r| r.id == id) {
-            cx.write_to_clipboard(ClipboardItem::new_string(row.path.display().to_string()));
+        if let Some(path) = self.path_of(id) {
+            cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
         }
         self.close_row_menu(cx);
     }

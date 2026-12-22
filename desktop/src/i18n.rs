@@ -609,6 +609,18 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
         "Reproduce el sample al hacer clic o moverte con las flechas. Espacio pausa y sigue, ← y → mueven 2 segundos.",
     ),
     (
+        "folder_inside",
+        "Essa pasta já está na biblioteca, dentro de",
+        "This folder is already in the library, inside",
+        "Esta carpeta ya está en la biblioteca, dentro de",
+    ),
+    (
+        "folder_holds",
+        "Essa pasta contém uma que já está na biblioteca:",
+        "This folder holds one that's already in the library:",
+        "Esta carpeta contiene una que ya está en la biblioteca:",
+    ),
+    (
         "looking",
         "Procurando samples",
         "Looking for samples",

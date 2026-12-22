@@ -158,10 +158,9 @@ impl Player {
         self.stop();
         let file = File::open(path).map_err(|e| e.to_string())?;
         let source = rodio::Decoder::try_from(file).map_err(|e| e.to_string())?;
-        // Not measured yet: the file's own header knows.
-        let length = length
-            .map(Duration::from_secs_f32)
-            .or_else(|| rodio::Source::total_duration(&source));
+        // The file's own header knows best. The measured length is only a
+        // fallback: analysis stops reading at five minutes.
+        let length = rodio::Source::total_duration(&source).or(length.map(Duration::from_secs_f32));
         let player = rodio::Player::connect_new(self.device()?.mixer());
         player.set_volume(self.gain());
         player.append(source);

@@ -324,6 +324,31 @@ pub(crate) struct KnownFile {
     pub missing: bool,
 }
 
+/// Why [`Library::add_root`] refused a folder, with the name of the library
+/// folder it overlaps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootOverlap {
+    /// The new folder is inside this library folder.
+    Inside(String),
+    /// The new folder holds this library folder.
+    Holds(String),
+}
+
+impl std::fmt::Display for RootOverlap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RootOverlap::Inside(n) => {
+                write!(f, "this folder is already in the library, inside {n}")
+            }
+            RootOverlap::Holds(n) => {
+                write!(f, "this folder holds {n}, which is already in the library")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RootOverlap {}
+
 /// What [`Library::add_scanned`] did with one part of a scan.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ScanBatch {
@@ -362,6 +387,19 @@ impl Library {
 
     pub fn add_root(&self, path: &Path) -> Result<i64> {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        // A folder inside another one, or holding another one, would list
+        // and analyse the same samples twice.
+        for root in self.roots()? {
+            if root.path == path {
+                continue;
+            }
+            if path.starts_with(&root.path) {
+                return Err(RootOverlap::Inside(root.name).into());
+            }
+            if root.path.starts_with(&path) {
+                return Err(RootOverlap::Holds(root.name).into());
+            }
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -844,11 +882,19 @@ impl Library {
     pub fn stats(&self) -> Result<Stats> {
         Ok(self.conn.query_row(
             "SELECT count(*),
-                    (SELECT count(*) FROM analysis a JOIN files f ON f.id = a.file_id WHERE f.missing = 0),
-                    (SELECT count(*) FROM embeddings e JOIN files f ON f.id = e.file_id WHERE f.missing = 0)
+                    (SELECT count(*) FROM analysis a JOIN files f ON f.id = a.file_id
+                     JOIN roots r ON r.id = f.root_id WHERE f.missing = 0 AND r.online = 1),
+                    (SELECT count(*) FROM embeddings e JOIN files f ON f.id = e.file_id
+                     JOIN roots r ON r.id = f.root_id WHERE f.missing = 0 AND r.online = 1)
              FROM files f JOIN roots r ON r.id = f.root_id WHERE f.missing = 0 AND r.online = 1",
             [],
-            |r| Ok(Stats { files: r.get(0)?, analyzed: r.get(1)?, embedded: r.get(2)? }),
+            |r| {
+                Ok(Stats {
+                    files: r.get(0)?,
+                    analyzed: r.get(1)?,
+                    embedded: r.get(2)?,
+                })
+            },
         )?)
     }
 
@@ -920,6 +966,18 @@ impl Library {
         let is_loop = score > crate::analysis::LOOP_THRESHOLD;
         let kind = if is_loop { Kind::Loop } else { Kind::OneShot };
         set_kind(&self.conn, id, Some(kind), Source::Dsp)?;
+        // A new measurement replaces the old one whole: a tempo or key the
+        // last analysis found and this one doesn't must not stay behind.
+        self.conn.execute(
+            "UPDATE files SET
+                bpm = CASE WHEN bpm_src = 'dsp' THEN NULL ELSE bpm END,
+                bpm_src = CASE WHEN bpm_src = 'dsp' THEN NULL ELSE bpm_src END,
+                key_tonic = CASE WHEN key_src = 'dsp' THEN NULL ELSE key_tonic END,
+                key_minor = CASE WHEN key_src = 'dsp' THEN NULL ELSE key_minor END,
+                key_src = CASE WHEN key_src = 'dsp' THEN NULL ELSE key_src END
+             WHERE id = ?1",
+            [id],
+        )?;
         if a.is_loop
             && let Some(b) = a.bpm
         {
@@ -2414,5 +2472,74 @@ mod tests {
         assert_eq!(relative_key(0, false), (9, true));
         lib.set_setting("lang", "pt").unwrap();
         assert_eq!(lib.setting("lang").unwrap().as_deref(), Some("pt"));
+    }
+
+    #[test]
+    fn a_new_analysis_drops_the_old_tempo_and_key() {
+        let (lib, _) = lib_with(&[("Misc/Thing.wav", "a")]);
+        let id = lib.query(&Query::default()).unwrap()[0].id;
+        lib.save_analysis(id, &analysis(true, Some(128.0)), &[])
+            .unwrap();
+        let row = lib.row(id).unwrap().unwrap();
+        assert_eq!(row.bpm, Some(128.0));
+        assert!(row.key.is_some());
+        // Measured again, now as a one shot with no clear key.
+        let mut again = analysis(false, None);
+        again.key = None;
+        lib.save_analysis(id, &again, &[]).unwrap();
+        let row = lib.row(id).unwrap().unwrap();
+        assert_eq!(row.kind, Some(Kind::OneShot));
+        assert_eq!(row.bpm, None);
+        assert_eq!(row.key, None);
+    }
+
+    #[test]
+    fn a_tempo_from_the_name_survives_a_new_analysis() {
+        let (lib, _) = lib_with(&[("Loops/Groove 90 BPM.wav", "a")]);
+        let id = lib.query(&Query::default()).unwrap()[0].id;
+        lib.save_analysis(id, &analysis(false, None), &[]).unwrap();
+        assert_eq!(lib.row(id).unwrap().unwrap().bpm, Some(90.0));
+    }
+
+    #[test]
+    fn folders_inside_each_other_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let drums = dir.path().join("Drums");
+        std::fs::create_dir_all(drums.join("Kicks")).unwrap();
+        let lib = Library::in_memory().unwrap();
+        lib.add_root(&drums).unwrap();
+        let inside = lib.add_root(&drums.join("Kicks")).unwrap_err();
+        assert_eq!(
+            inside.downcast_ref::<RootOverlap>(),
+            Some(&RootOverlap::Inside("Drums".into()))
+        );
+        let holds = lib.add_root(dir.path()).unwrap_err();
+        assert_eq!(
+            holds.downcast_ref::<RootOverlap>(),
+            Some(&RootOverlap::Holds("Drums".into()))
+        );
+        // Adding the same folder again is fine, and a sibling too.
+        lib.add_root(&drums).unwrap();
+        std::fs::create_dir_all(dir.path().join("Drums 2")).unwrap();
+        lib.add_root(&dir.path().join("Drums 2")).unwrap();
+        assert_eq!(lib.roots().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn progress_ignores_unplugged_folders() {
+        let mut lib = Library::in_memory().unwrap();
+        let on = lib.add_root(Path::new("/on")).unwrap();
+        let off = lib.add_root(Path::new("/off")).unwrap();
+        lib.apply_scan(on, "on", &[nf("a.wav", "a")], &[], &[])
+            .unwrap();
+        lib.apply_scan(off, "off", &[nf("b.wav", "b"), nf("c.wav", "c")], &[], &[])
+            .unwrap();
+        for row in lib.query(&Query::default()).unwrap() {
+            lib.save_analysis(row.id, &analysis(false, None), &[])
+                .unwrap();
+        }
+        lib.set_root_online(off, false).unwrap();
+        let s = lib.stats().unwrap();
+        assert_eq!((s.files, s.analyzed), (1, 1));
     }
 }

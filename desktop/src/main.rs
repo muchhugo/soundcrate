@@ -311,6 +311,8 @@ pub struct Browser {
     volume_before_mute: f32,
     /// The section picked on the waveform, as fractions of the length.
     pub selection: Option<(f32, f32)>,
+    /// The part of the file the player is playing, when it plays a cut.
+    played_section: Option<(f32, f32)>,
     selecting: Option<f32>,
     /// A file ready to be dragged out instead of the original.
     pub prepared: Option<Prepared>,
@@ -510,6 +512,7 @@ impl Browser {
             fullscreen: false,
             volume_before_mute: 0.8,
             selection: None,
+            played_section: None,
             selecting: None,
             prepared: None,
             handle_press: false,
@@ -956,7 +959,14 @@ impl Browser {
                 let lib = Library::open(&db)?;
                 if place == Place::Duplicates {
                     let groups = lib.exact_duplicates()?;
-                    let ids: Vec<i64> = groups.into_iter().flatten().collect();
+                    // The search and filters pick the groups: a group shows
+                    // whole when any of its copies matches.
+                    let allowed = lib.matching_ids(&q)?;
+                    let ids: Vec<i64> = groups
+                        .into_iter()
+                        .filter(|g| g.iter().any(|id| allowed.contains(id)))
+                        .flatten()
+                        .collect();
                     return Ok::<_, anyhow::Error>((lib.rows(&ids)?, HashMap::new()));
                 }
                 let Some(v) = vector else {
@@ -1348,6 +1358,7 @@ impl Browser {
         let generation = self.preview_generation;
         let adjust = self.adjustment(&row);
         let section = self.selection.filter(|_| self.selected == Some(id));
+        self.played_section = section;
         if adjust.is_none() && section.is_none() {
             self.prepared = None;
             match self.player.play_file(&row.path, row.duration) {
@@ -1480,6 +1491,23 @@ impl Browser {
         parts.join(" ")
     }
 
+    /// Where the playhead is on the whole file's waveform, 0 to 1. A cut
+    /// plays as its own short sound, so its progress is placed inside it.
+    pub fn play_position(&self) -> Option<f32> {
+        Some(place_in_section(
+            self.player.progress()?,
+            self.played_section,
+        ))
+    }
+
+    /// A sample the window shows, in the list or in the player.
+    fn shown_row(&self, id: i64) -> Option<&Row> {
+        self.rows
+            .iter()
+            .find(|r| r.id == id)
+            .or_else(|| self.player_row.as_ref().filter(|r| r.id == id))
+    }
+
     /// Space: pauses and goes on with the sample playing, as in Splice. A
     /// sample selected while another plays starts instead.
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -1498,13 +1526,13 @@ impl Browser {
     }
 
     pub fn toggle_favorite(&mut self, id: i64, cx: &mut Context<Self>) {
-        let on = !self
-            .rows
-            .iter()
-            .find(|r| r.id == id)
-            .is_some_and(|r| r.favorite);
+        // The sample may be only in the player now, after a change of page.
+        let on = !self.shown_row(id).is_some_and(|r| r.favorite);
         if self.lib.set_favorite(id, on).is_ok() {
             if let Some(r) = self.row_index(id).and_then(|i| self.rows.get_mut(i)) {
+                r.favorite = on;
+            }
+            if let Some(r) = self.player_row.as_mut().filter(|r| r.id == id) {
                 r.favorite = on;
             }
             if self.place == Place::Favorites {
@@ -1903,7 +1931,17 @@ impl Browser {
                 }
                 self.refresh_sidebar();
             }
-            Err(e) => self.status = e.to_string().into(),
+            Err(e) => {
+                self.status = match e.downcast_ref::<soundcrate_core::db::RootOverlap>() {
+                    Some(soundcrate_core::db::RootOverlap::Inside(n)) => {
+                        format!("{} {n}.", t(self.lang, "folder_inside")).into()
+                    }
+                    Some(soundcrate_core::db::RootOverlap::Holds(n)) => {
+                        format!("{} {n}.", t(self.lang, "folder_holds")).into()
+                    }
+                    None => e.to_string().into(),
+                }
+            }
         }
         cx.notify();
     }
@@ -1989,6 +2027,10 @@ impl Browser {
         );
         self.search
             .update(cx, |i, cx| i.set_placeholder(placeholder, cx));
+        // The BPM range fields were made in the old language.
+        for (input, key) in [(&self.bpm_from_input, "from"), (&self.bpm_to_input, "to")] {
+            input.update(cx, |i, cx| i.set_placeholder(t(lang, key), cx));
+        }
         cx.notify();
     }
 
@@ -2380,6 +2422,14 @@ fn pick_rows(
     Vec::new()
 }
 
+/// Progress through what plays, as a place on the whole file.
+fn place_in_section(p: f32, section: Option<(f32, f32)>) -> f32 {
+    match section {
+        Some((a, b)) => a + p * (b - a),
+        None => p,
+    }
+}
+
 fn bind_keys(cx: &mut App) {
     text_input::bind_keys(cx);
     let list = Some("Browser");
@@ -2535,6 +2585,14 @@ mod mini_wave_tests {
         // A plain press on a picked row keeps them; elsewhere starts over.
         assert_eq!(pick_rows(&ids, &two, Some(2), 0, false, false), [10, 12]);
         assert!(pick_rows(&ids, &two, Some(2), 4, false, false).is_empty());
+    }
+
+    #[test]
+    fn a_cut_moves_the_playhead_only_inside_it() {
+        assert_eq!(place_in_section(0.5, None), 0.5);
+        // Half way through the cut from 40% to 60% is the middle of the file.
+        assert!((place_in_section(0.5, Some((0.4, 0.6))) - 0.5).abs() < 1e-6);
+        assert!((place_in_section(0.0, Some((0.4, 0.6))) - 0.4).abs() < 1e-6);
     }
 
     #[test]

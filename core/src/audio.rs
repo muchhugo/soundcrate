@@ -98,6 +98,33 @@ fn frame_limit(max_secs: Option<f64>, sample_rate: u32) -> Option<usize> {
     max_secs.map(|s| (s * f64::from(sample_rate)).ceil() as usize)
 }
 
+/// The file's length in seconds as its header states it, without decoding.
+/// None when the format doesn't say.
+pub fn header_duration(path: &Path) -> Option<f64> {
+    let file = File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let track = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)?;
+    let frames = track.codec_params.n_frames?;
+    let rate = track.codec_params.sample_rate.filter(|&r| r > 0)?;
+    Some(frames as f64 / f64::from(rate))
+}
+
 /// Runs symphonia over the file and hands each decoded packet to `sink` as
 /// interleaved samples with its channel count. Returns the sample rate and the
 /// last channel count seen.
@@ -378,5 +405,17 @@ mod tests {
         let a = load_mono_at(&p, 48_000, None).unwrap();
         assert!(!a.samples.is_empty());
         assert!(a.samples.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn the_header_knows_the_whole_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("long.wav");
+        let frames: Vec<Vec<f32>> = (0..8000 * 3).map(|_| vec![0.1]).collect();
+        write_wav(&p, 8000, 1, &frames);
+        // Decoding stops at one second; the header still says three.
+        let cut = decode_mono(&p, Some(1.0)).unwrap();
+        assert_eq!(cut.samples.len(), 8000);
+        assert_eq!(header_duration(&p), Some(3.0));
     }
 }

@@ -421,6 +421,13 @@ pub fn words(name: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut prev: Option<char> = None;
     for c in name.chars() {
+        // macOS often stores "ç" as "c" followed by a combining cedilla.
+        // The mark belongs to the letter before it: drop it, as the accent
+        // folding below does for a composed letter, instead of splitting
+        // the word there.
+        if ('\u{0300}'..='\u{036F}').contains(&c) {
+            continue;
+        }
         if !c.is_alphanumeric() && c != '&' {
             flush(&mut cur, &mut out);
             prev = None;
@@ -739,5 +746,14 @@ mod tests {
         assert_eq!(tags("Funk BR Vol 2/kick.wav").genre, Some("funk_br"));
         assert_eq!(tags("Lo-Fi Dreams/keys.wav").genre, Some("lofi"));
         assert_eq!(tags("kick.wav").pack.as_deref(), Some("Samples"));
+    }
+
+    #[test]
+    fn mac_style_accents_keep_words_whole() {
+        // "Caçapa" and "Órgão Pad" as macOS file names often spell them.
+        assert_eq!(words("Cac\u{327}apa"), words("Caçapa"));
+        assert_eq!(words("Cac\u{327}apa"), ["cacapa"]);
+        assert_eq!(words("O\u{301}rga\u{303}o Pad"), words("Órgão Pad"));
+        assert_eq!(words("O\u{301}rga\u{303}o Pad"), ["orgao", "pad"]);
     }
 }

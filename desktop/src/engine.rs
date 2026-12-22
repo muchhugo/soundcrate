@@ -502,11 +502,20 @@ fn analysis_thread(
 /// Measures one file. Long files are cut at five minutes: nobody browses
 /// whole songs as samples, and it keeps the queue moving.
 fn measure(path: &Path) -> Option<(analysis::Analysis, Vec<(f32, f32)>)> {
-    let audio = audio::decode_mono(path, Some(300.0)).ok()?;
+    const LONGEST: f64 = 300.0;
+    let audio = audio::decode_mono(path, Some(LONGEST)).ok()?;
     if audio.samples.is_empty() {
         return None;
     }
-    let a = analysis::analyze(&audio);
+    let mut a = analysis::analyze(&audio);
+    // Cut at five minutes: the length shown and used by the player comes
+    // from the whole file.
+    let read = audio.samples.len() as f64 / f64::from(audio.sample_rate.max(1));
+    if read >= LONGEST - 0.01
+        && let Some(whole) = audio::header_duration(path)
+    {
+        a.duration_secs = a.duration_secs.max(whole as f32);
+    }
     let peaks = analysis::waveform_peaks(&audio.samples, WAVEFORM_POINTS);
     Some((a, peaks))
 }

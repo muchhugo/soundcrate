@@ -2032,11 +2032,7 @@ impl Browser {
                 s.clamp(0.0, 1.0)
             }
         });
-        let progress = if playing {
-            self.player.progress()
-        } else {
-            None
-        };
+        let progress = if playing { self.play_position() } else { None };
         let row_h = if self.compact { ROW_H_COMPACT } else { ROW_H };
         let cover_side = row_cover_side(self.compact);
         let (root, pack_dir) = (row.root_id, row.pack_dir.clone());
@@ -2640,7 +2636,7 @@ impl Browser {
             _ => Vec::new(),
         };
         let progress = if self.playing == self.selected {
-            self.player.progress()
+            self.play_position()
         } else {
             None
         };
@@ -2712,7 +2708,7 @@ impl Browser {
         let playing = self.sounding(id);
         let prepared_here = self.prepared.as_ref().is_some_and(|p| p.id == id);
         let progress = if self.playing == Some(id) {
-            self.player.progress()
+            self.play_position()
         } else {
             None
         };
