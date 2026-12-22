@@ -212,7 +212,33 @@ impl Player {
         (p < 1.0).then_some(p)
     }
 
+    /// A sound is loaded and not finished, playing or paused.
     pub fn is_playing(&self) -> bool {
         self.player.as_ref().is_some_and(|p| !p.empty())
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.player.as_ref().is_some_and(|p| p.is_paused())
+    }
+
+    /// Pauses a sound that plays, or goes on with a paused one.
+    pub fn toggle_pause(&mut self) {
+        if let Some(p) = &self.player {
+            if p.is_paused() {
+                p.play();
+            } else {
+                p.pause();
+            }
+        }
+    }
+
+    /// Jumps `secs` forward (or back, when negative) in the sound playing.
+    pub fn nudge(&mut self, secs: f32) -> bool {
+        let (Some(p), Some(len)) = (&self.player, self.length) else {
+            return false;
+        };
+        let now = p.get_pos().as_secs_f32();
+        let to = (now + secs).clamp(0.0, (len.as_secs_f32() - 0.05).max(0.0));
+        p.try_seek(Duration::from_secs_f32(to)).is_ok()
     }
 }

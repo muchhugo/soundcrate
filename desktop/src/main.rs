@@ -33,9 +33,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext, Bounds, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
-    MouseButton, MouseMoveEvent, PathPromptOptions, Pixels, Point, ScrollStrategy, SharedString,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, px,
-    size,
+    Modifiers, MouseButton, MouseMoveEvent, PathPromptOptions, Pixels, Point, ScrollStrategy,
+    SharedString, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
+    actions, px, size,
 };
 
 use soundcrate_core::audio::{self, PlanarAudio};
@@ -44,7 +44,7 @@ use soundcrate_core::similar::VectorIndex;
 use soundcrate_core::stretch;
 use soundcrate_core::tags::Kind;
 
-use engine::{Engine, Event, ModelState};
+use engine::{Engine, Event, ModelState, TextModel};
 use i18n::{Lang, num, t};
 use player::Player;
 use text_input::{InputEvent, TextInput};
@@ -54,6 +54,10 @@ const DRAG_START: f32 = 6.0;
 /// How long a message shows over the list.
 const STATUS_SHOWN: Duration = Duration::from_secs(6);
 /// How many results "similar sounds" and "search by sound" show.
+/// How far ← and → jump in the sample playing, in seconds.
+const SEEK_STEP: f32 = 2.0;
+/// How many rows Page Up and Page Down move.
+const PAGE_ROWS: usize = 10;
 const SIMILAR_RESULTS: usize = 300;
 
 actions!(
@@ -87,7 +91,13 @@ actions!(
         LangEn,
         LangEs,
         VolumeUp,
-        VolumeDown
+        VolumeDown,
+        SeekBack,
+        SeekForward,
+        PageUp,
+        PageDown,
+        First,
+        Last
     ]
 );
 
@@ -232,7 +242,11 @@ pub struct Browser {
     preview_generation: u64,
     pub selected: Option<i64>,
     pub playing: Option<i64>,
-    pub(crate) press: Option<(usize, Point<Pixels>)>,
+    /// A press on a row: the sample's id and where it began.
+    pub(crate) press: Option<(i64, Point<Pixels>)>,
+    /// Samples picked together with Shift or Cmd (Ctrl), to favourite, add
+    /// to a collection or drag at once. Empty when only one is selected.
+    pub marked: Vec<i64>,
     pub search: Entity<TextInput>,
     pub phrase_mode: bool,
     /// The settings page, open at one of its parts.
@@ -262,6 +276,8 @@ pub struct Browser {
     pub theme: ThemePref,
     /// Shorter rows in the list.
     pub compact: bool,
+    /// Play a sample as soon as it's selected, by a click or the arrows.
+    pub autoplay: bool,
     /// Space the app's data and its AI model take on disk, once measured.
     pub disk: Option<(u64, u64)>,
     /// The filter counts of the pack the window shows, which replace the
@@ -274,6 +290,8 @@ pub struct Browser {
     closed_menu: Option<(&'static str, Instant)>,
     pub stats: Stats,
     pub model: ModelState,
+    /// The text model's download, once it has started.
+    pub text_model: Option<TextModel>,
     pub index: Arc<VectorIndex>,
     pub player: Player,
     pub match_project: bool,
@@ -410,6 +428,7 @@ impl Browser {
 
         let theme = ThemePref::from_code(&lib.setting("theme").ok().flatten().unwrap_or_default());
         let compact = lib.setting("compact").ok().flatten().as_deref() == Some("1");
+        let autoplay = lib.setting("autoplay").ok().flatten().as_deref() != Some("0");
         let analysis_fast = lib.setting("analysis_fast").ok().flatten().as_deref() == Some("1");
         let battery_pause = lib.setting("battery_pause").ok().flatten().as_deref() != Some("0");
         let engine = match Engine::start(db_path.clone(), analysis_fast, battery_pause) {
@@ -450,6 +469,7 @@ impl Browser {
             selected: None,
             playing: None,
             press: None,
+            marked: Vec::new(),
             search,
             phrase_mode: false,
             settings: None,
@@ -469,12 +489,14 @@ impl Browser {
             status_at: Instant::now(),
             theme,
             compact,
+            autoplay,
             disk: None,
             pack_facets: None,
             player_row: None,
             closed_menu: None,
             stats: Stats::default(),
             model: ModelState::Missing,
+            text_model: None,
             index: Arc::new(VectorIndex::new(soundcrate_core::clap::DIM, vec![], vec![])),
             player: Player::default(),
             match_project,
@@ -614,6 +636,7 @@ impl Browser {
                 }
                 Event::Embedded(vecs) => self.vector_backlog.extend(vecs),
                 Event::Model(state) => self.model = state,
+                Event::TextModel(state) => self.text_model = Some(state),
                 Event::TextVector { query, result } => match result {
                     Ok(vector) => {
                         self.mode = Mode::Phrase {
@@ -681,7 +704,7 @@ impl Browser {
         if self.reload_pending && self.last_reload.elapsed() > every {
             self.reload(cx);
         }
-        if changed || self.player.is_playing() {
+        if changed || (self.player.is_playing() && !self.player.is_paused()) {
             cx.notify();
         }
     }
@@ -1267,7 +1290,7 @@ impl Browser {
         if let Some(ix) = self.row_index(id) {
             self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
         }
-        if play {
+        if play && self.autoplay {
             self.play(id, cx);
         }
         cx.notify();
@@ -1457,15 +1480,21 @@ impl Browser {
         parts.join(" ")
     }
 
+    /// Space: pauses and goes on with the sample playing, as in Splice. A
+    /// sample selected while another plays starts instead.
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        if self.player.is_playing() {
-            self.preview_generation = self.preview_generation.wrapping_add(1);
-            self.player.stop();
-            self.playing = None;
+        let this_one = self.selected.is_none() || self.playing == self.selected;
+        if self.player.is_playing() && this_one {
+            self.player.toggle_pause();
             cx.notify();
         } else if let Some(id) = self.selected {
             self.play(id, cx);
         }
+    }
+
+    /// The sample `id` is sounding now: playing and not paused.
+    pub fn sounding(&self, id: i64) -> bool {
+        self.playing == Some(id) && self.player.is_playing() && !self.player.is_paused()
     }
 
     pub fn toggle_favorite(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -1531,10 +1560,34 @@ impl Browser {
         self.reload(cx);
     }
 
-    pub fn row_pressed(&mut self, ix: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
-        self.press = Some((ix, position));
-        if let Some(id) = self.rows.get(ix).map(|r| r.id) {
-            self.select(id, true, cx);
+    pub fn row_pressed(
+        &mut self,
+        ix: usize,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.rows.get(ix).map(|r| r.id) else {
+            return;
+        };
+        let anchor = self.selected.and_then(|s| self.row_index(s));
+        self.marked = pick(&self.rows, &self.marked, anchor, ix, modifiers, cx);
+        let picking = modifiers.shift || modifiers.secondary(cx);
+        self.press = Some((id, position));
+        // Picking several only selects; a plain press plays as before.
+        self.select(id, !picking, cx);
+        if self.marked.len() > 1 {
+            self.status = format!("{} {}", self.marked.len(), t(self.lang, "picked")).into();
+        }
+    }
+
+    /// The samples an action on `id` applies to: every picked one when `id`
+    /// is among them, or `id` alone.
+    pub fn acting_on(&self, id: i64) -> Vec<i64> {
+        if self.marked.len() > 1 && self.marked.contains(&id) {
+            self.marked.clone()
+        } else {
+            vec![id]
         }
     }
 
@@ -1566,7 +1619,7 @@ impl Browser {
             }
             return;
         }
-        let Some((ix, start)) = self.press else {
+        let Some((id, start)) = self.press else {
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
@@ -1579,12 +1632,28 @@ impl Browser {
             return;
         }
         self.press = None;
-        let Some(row) = self.rows.get(ix).cloned() else {
+        // Rows drag the original files, every picked one together. The
+        // detail panel's handle drags the prepared version.
+        let rows: Vec<&Row> = self
+            .acting_on(id)
+            .into_iter()
+            .filter_map(|id| {
+                self.rows
+                    .iter()
+                    .chain(self.player_row.as_ref())
+                    .find(|r| r.id == id)
+            })
+            .collect();
+        let Some(first) = rows.first() else {
             return;
         };
-        // Rows drag the original file. The detail panel's handle drags the
-        // prepared version.
-        drag_out::start(row.path.clone(), row.name.clone(), window, cx);
+        let name = if rows.len() > 1 {
+            format!("{} {}", rows.len(), t(self.lang, "samples"))
+        } else {
+            first.name.clone()
+        };
+        let paths = rows.iter().map(|r| r.path.clone()).collect();
+        drag_out::start(paths, name, window, cx);
     }
 
     /// Starts dragging the prepared version (project key and tempo, or a
@@ -1602,7 +1671,7 @@ impl Browser {
         self.handle_press = false;
         if let Some(p) = self.prepared.clone() {
             let name = file_label(&p.path);
-            drag_out::start(p.path, name, window, cx);
+            drag_out::start(vec![p.path], name, window, cx);
         }
         true
     }
@@ -1754,11 +1823,13 @@ impl Browser {
             .collections_of(id)
             .unwrap_or_default()
             .contains(&collection);
-        let _ = if inside {
-            self.lib.remove_from_collection(collection, id)
-        } else {
-            self.lib.add_to_collection(collection, id)
-        };
+        for id in self.acting_on(id) {
+            let _ = if inside {
+                self.lib.remove_from_collection(collection, id)
+            } else {
+                self.lib.add_to_collection(collection, id)
+            };
+        }
         self.refresh_sidebar();
         if self.place == Place::Collection(collection) {
             self.reload(cx);
@@ -1835,6 +1906,32 @@ impl Browser {
             Err(e) => self.status = e.to_string().into(),
         }
         cx.notify();
+    }
+
+    /// Asks before forgetting a library folder: its favourites, collections
+    /// and analysis go with it, and a big one takes a while to read again.
+    pub fn confirm_remove_root(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang;
+        let name = self
+            .roots
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.name.clone())
+            .unwrap_or_default();
+        let question = format!("{} \u{201c}{name}\u{201d}?", t(lang, "remove_folder_q"));
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &question,
+            Some(t(lang, "remove_folder_detail")),
+            &[t(lang, "remove"), t(lang, "cancel")],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update(cx, |this, cx| this.remove_root(id, cx)).ok();
+            }
+        })
+        .detach();
     }
 
     pub fn remove_root(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -2018,6 +2115,38 @@ impl Browser {
         self.toggle_play(cx);
     }
 
+    pub(crate) fn seek_back(&mut self, _: &SeekBack, _: &mut Window, cx: &mut Context<Self>) {
+        if self.player.nudge(-SEEK_STEP) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn seek_forward(&mut self, _: &SeekForward, _: &mut Window, cx: &mut Context<Self>) {
+        if self.player.nudge(SEEK_STEP) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.step(-(PAGE_ROWS as isize), cx);
+    }
+
+    pub(crate) fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.step(PAGE_ROWS as isize, cx);
+    }
+
+    pub(crate) fn first(&mut self, _: &First, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.rows.first().map(|r| r.id) {
+            self.select(id, true, cx);
+        }
+    }
+
+    pub(crate) fn last(&mut self, _: &Last, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.rows.last().map(|r| r.id) {
+            self.select(id, true, cx);
+        }
+    }
+
     pub(crate) fn favorite_action(
         &mut self,
         _: &ToggleFavorite,
@@ -2025,8 +2154,35 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         if let Some(id) = self.selected {
-            self.toggle_favorite(id, cx);
+            let ids = self.acting_on(id);
+            if ids.len() > 1 {
+                self.favorite_all(&ids, cx);
+            } else {
+                self.toggle_favorite(id, cx);
+            }
         }
+    }
+
+    /// Favourites every picked sample, or takes them all out when every one
+    /// already is.
+    fn favorite_all(&mut self, ids: &[i64], cx: &mut Context<Self>) {
+        let all_on = ids.iter().all(|id| {
+            self.rows
+                .iter()
+                .find(|r| r.id == *id)
+                .is_some_and(|r| r.favorite)
+        });
+        for &id in ids {
+            if self.lib.set_favorite(id, !all_on).is_ok()
+                && let Some(r) = self.rows.iter_mut().find(|r| r.id == id)
+            {
+                r.favorite = !all_on;
+            }
+        }
+        if self.place == Place::Favorites {
+            self.reload(cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn similar_action(
@@ -2059,6 +2215,8 @@ impl Browser {
             self.settings = None;
         } else if self.correcting.is_some() {
             self.correcting = None;
+        } else if self.marked.len() > 1 {
+            self.marked.clear();
         } else if !matches!(self.mode, Mode::Normal) {
             self.exit_mode(cx);
         }
@@ -2167,6 +2325,61 @@ fn prepared_path(
     data.join("Prepared").join(format!("{name} {code}.wav"))
 }
 
+/// The samples picked after a press on row `ix`: Cmd (Ctrl) adds or takes
+/// out one, Shift takes every row from the selected one to it, and a plain
+/// press on a row that isn't picked starts over.
+fn pick(
+    rows: &[Row],
+    marked: &[i64],
+    anchor: Option<usize>,
+    ix: usize,
+    modifiers: Modifiers,
+    cx: &App,
+) -> Vec<i64> {
+    pick_rows(
+        &rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+        marked,
+        anchor,
+        ix,
+        modifiers.shift,
+        modifiers.secondary(cx),
+    )
+}
+
+fn pick_rows(
+    ids: &[i64],
+    marked: &[i64],
+    anchor: Option<usize>,
+    ix: usize,
+    shift: bool,
+    toggle: bool,
+) -> Vec<i64> {
+    let id = ids[ix];
+    if shift && let Some(a) = anchor {
+        let (lo, hi) = (a.min(ix), a.max(ix));
+        return ids[lo..=hi].to_vec();
+    }
+    if toggle {
+        let mut out = marked.to_vec();
+        if out.is_empty()
+            && let Some(a) = anchor
+        {
+            out.push(ids[a]);
+        }
+        if let Some(i) = out.iter().position(|m| *m == id) {
+            out.remove(i);
+        } else {
+            out.push(id);
+        }
+        return out;
+    }
+    // A plain press on a picked row keeps them, to drag them all.
+    if marked.len() > 1 && marked.contains(&id) {
+        return marked.to_vec();
+    }
+    Vec::new()
+}
+
 fn bind_keys(cx: &mut App) {
     text_input::bind_keys(cx);
     let list = Some("Browser");
@@ -2178,6 +2391,12 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("f", ToggleFavorite, not_typing),
         KeyBinding::new("s", FindSimilar, not_typing),
         KeyBinding::new("escape", Escape, not_typing),
+        KeyBinding::new("left", SeekBack, not_typing),
+        KeyBinding::new("right", SeekForward, not_typing),
+        KeyBinding::new("pageup", PageUp, not_typing),
+        KeyBinding::new("pagedown", PageDown, not_typing),
+        KeyBinding::new("home", First, not_typing),
+        KeyBinding::new("end", Last, not_typing),
     ]);
     // Cmd on a Mac, Ctrl elsewhere.
     macro_rules! m {
@@ -2303,6 +2522,20 @@ fn main() {
 #[cfg(test)]
 mod mini_wave_tests {
     use super::*;
+
+    #[test]
+    fn picking_several_samples() {
+        let ids = [10, 11, 12, 13, 14];
+        // Shift from the selected row (1) to row 3.
+        assert_eq!(pick_rows(&ids, &[], Some(1), 3, true, false), [11, 12, 13]);
+        // Cmd adds to the selected one, then takes one out again.
+        let two = pick_rows(&ids, &[], Some(0), 2, false, true);
+        assert_eq!(two, [10, 12]);
+        assert_eq!(pick_rows(&ids, &two, Some(2), 0, false, true), [12]);
+        // A plain press on a picked row keeps them; elsewhere starts over.
+        assert_eq!(pick_rows(&ids, &two, Some(2), 0, false, false), [10, 12]);
+        assert!(pick_rows(&ids, &two, Some(2), 4, false, false).is_empty());
+    }
 
     #[test]
     fn empty_and_short_waveforms_render_without_panic() {

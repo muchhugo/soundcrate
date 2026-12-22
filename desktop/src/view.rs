@@ -24,7 +24,7 @@ use soundcrate_core::db::{Row, Sort, Source};
 use soundcrate_core::tags::Kind;
 
 use crate::covers;
-use crate::engine::ModelState;
+use crate::engine::{ModelState, TextModel};
 use crate::fonts::UI_FONT;
 use crate::i18n::{Lang, label, num, reveal_text, t};
 use crate::text_input::TextInput;
@@ -886,8 +886,11 @@ impl Browser {
         let s = self.stats;
         let ai = self.model == ModelState::Ready;
         let reading = self.scanning.map(|(_, p)| p.found);
-        let download = match self.model {
-            ModelState::Downloading(done, total) => Some(download_text(lang, done, total)),
+        let download = match (&self.model, &self.text_model) {
+            (ModelState::Downloading(done, total), _) => Some(download_text(lang, *done, *total)),
+            (_, Some(TextModel::Downloading(done, total))) => {
+                Some(download_line(lang, "text_downloading", *done, *total))
+            }
             _ => None,
         };
         let working = reading.is_some()
@@ -1992,8 +1995,8 @@ impl Browser {
         let lang = self.lang;
         let row: &Row = &self.rows[ix];
         let id = row.id;
-        let selected = self.selected == Some(id);
-        let playing = self.playing == Some(id) && self.player.is_playing();
+        let selected = self.selected == Some(id) || self.marked.contains(&id);
+        let playing = self.sounding(id);
         let kind = match row.kind {
             Some(Kind::Loop) => t(lang, "loop"),
             Some(Kind::OneShot) => t(lang, "oneshot"),
@@ -2068,7 +2071,7 @@ impl Browser {
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
-                    this.row_pressed(ix, ev.position, cx)
+                    this.row_pressed(ix, ev.position, ev.modifiers, cx)
                 }),
             )
             .child(
@@ -2706,7 +2709,7 @@ impl Browser {
         };
         let lang = self.lang;
         let id = row.id;
-        let playing = self.player.is_playing() && self.playing == Some(id);
+        let playing = self.sounding(id);
         let prepared_here = self.prepared.as_ref().is_some_and(|p| p.id == id);
         let progress = if self.playing == Some(id) {
             self.player.progress()
@@ -3130,6 +3133,10 @@ impl Browser {
                         cx.listener(|this, _: &ClickEvent, _, cx| this.set_compact(true, cx)),
                     ),
             );
+        let autoplay = self.autoplay;
+        let autoplay = switch("autoplay", autoplay).on_click(
+            cx.listener(move |this, _: &ClickEvent, _, cx| this.set_autoplay(!autoplay, cx)),
+        );
         let flat = flats();
         let notation = segments()
             .child(
@@ -3175,6 +3182,11 @@ impl Browser {
                 t(lang, "list_size"),
                 t(lang, "list_size_hint"),
                 sizes,
+            ))
+            .child(setting_block(
+                t(lang, "autoplay"),
+                t(lang, "autoplay_hint"),
+                autoplay,
             ))
             .child(setting_block(
                 t(lang, "key_names"),
@@ -3341,8 +3353,8 @@ impl Browser {
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(rgb(TEXT())).underline())
                                 .child(t(lang, "remove"))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.remove_root(rid, cx)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.confirm_remove_root(rid, window, cx)
                                 })),
                         ),
                     ),
@@ -3490,9 +3502,19 @@ impl Browser {
     fn settings_model(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang;
         let s = self.stats;
+        let downloading = matches!(self.model, ModelState::Downloading(..))
+            || matches!(self.text_model, Some(TextModel::Downloading(..)));
+        let stopped = !downloading
+            && (matches!(self.model, ModelState::DownloadStopped(..))
+                || matches!(self.text_model, Some(TextModel::Stopped(..))));
+        let failed = matches!(self.model, ModelState::DownloadFailed(_))
+            || matches!(self.text_model, Some(TextModel::Failed(_)));
         let (model_text, color) = match &self.model {
             ModelState::Missing => (t(lang, "models_missing").to_string(), DIM()),
             ModelState::Downloading(done, total) => (download_text(lang, *done, *total), DIM()),
+            ModelState::DownloadStopped(done, total) => {
+                (download_line(lang, "models_stopped", *done, *total), DIM())
+            }
             ModelState::DownloadFailed(e) => (
                 format!("{}: {e}", t(lang, "models_download_failed")),
                 USER(),
@@ -3525,6 +3547,19 @@ impl Browser {
                             num(lang, s.files)
                         )))
                     })
+                    .when_some(self.text_model.as_ref(), |d, text| {
+                        let line = match text {
+                            TextModel::Downloading(done, total) => {
+                                download_line(lang, "text_downloading", *done, *total)
+                            }
+                            TextModel::Stopped(done, total) => {
+                                download_line(lang, "text_stopped", *done, *total)
+                            }
+                            TextModel::Failed(e) => format!("{}: {e}", t(lang, "text_failed")),
+                            TextModel::Ready => t(lang, "text_ready").to_string(),
+                        };
+                        d.child(div().text_xs().text_color(rgb(DIM())).child(line))
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -3539,7 +3574,29 @@ impl Browser {
                     .child(button("choose-models", t(lang, "choose_models")).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.choose_models(cx)),
                     ))
-                    .when(matches!(self.model, ModelState::DownloadFailed(_)), |d| {
+                    .when(downloading, |d| {
+                        d.child(
+                            button("stop-model", t(lang, "models_stop")).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    if let Some(e) = &this.engine {
+                                        e.stop_download();
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
+                    .when(stopped, |d| {
+                        d.child(button("go-on-model", t(lang, "models_continue")).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if let Some(e) = &this.engine {
+                                    e.reload_model();
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .when(failed, |d| {
                         d.child(button("retry-model", t(lang, "models_retry")).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| {
                                 if let Some(e) = &this.engine {
@@ -3559,11 +3616,20 @@ impl Browser {
         } else {
             "Ctrl F"
         };
-        let rows: [(&str, &str); 6] = [
+        let pick = if cfg!(target_os = "macos") {
+            "⇧ / ⌘"
+        } else {
+            "Shift / Ctrl"
+        };
+        let rows: [(&str, &str); 10] = [
             ("↑ ↓", t(lang, "sc_move")),
+            ("PgUp PgDn", t(lang, "sc_page")),
+            ("Home End", t(lang, "sc_ends")),
             (t(lang, "space"), t(lang, "sc_play")),
+            ("← →", t(lang, "sc_seek")),
             ("F", t(lang, "sc_fav")),
             ("S", t(lang, "sc_similar")),
+            (pick, t(lang, "sc_pick")),
             (cmd, t(lang, "sc_search")),
             ("Esc", t(lang, "sc_escape")),
         ];
@@ -3756,6 +3822,12 @@ impl Render for Browser {
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::play_pause))
+            .on_action(cx.listener(Self::seek_back))
+            .on_action(cx.listener(Self::seek_forward))
+            .on_action(cx.listener(Self::page_up))
+            .on_action(cx.listener(Self::page_down))
+            .on_action(cx.listener(Self::first))
+            .on_action(cx.listener(Self::last))
             .on_action(cx.listener(Self::favorite_action))
             .on_action(cx.listener(Self::similar_action))
             .on_action(cx.listener(Self::focus_search))
@@ -3817,13 +3889,18 @@ impl Render for Browser {
 }
 
 fn download_text(lang: Lang, done: u64, total: u64) -> String {
+    download_line(lang, "models_downloading", done, total)
+}
+
+/// "<what> 40% (112 / 280 MB)", or "<what>…" before the size is known.
+fn download_line(lang: Lang, what: &str, done: u64, total: u64) -> String {
     const MB: u64 = 1_000_000;
     if total == 0 {
-        return format!("{}…", t(lang, "models_downloading"));
+        return format!("{}…", t(lang, what));
     }
     format!(
         "{} {}% ({} / {} MB)",
-        t(lang, "models_downloading"),
+        t(lang, what),
         done * 100 / total,
         done / MB,
         total / MB

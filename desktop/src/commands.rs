@@ -45,6 +45,12 @@ impl Browser {
         cx.notify();
     }
 
+    pub fn set_autoplay(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.autoplay = on;
+        let _ = self.lib.set_setting("autoplay", if on { "1" } else { "0" });
+        cx.notify();
+    }
+
     pub fn set_analysis_fast(&mut self, fast: bool, cx: &mut Context<Self>) {
         self.analysis_fast = fast;
         let _ = self

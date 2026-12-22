@@ -43,6 +43,13 @@ actions!(
         Home,
         End,
         ShowCharacterPalette,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        SelectHome,
+        SelectEnd,
+        Undo,
         Paste,
         Cut,
         Copy,
@@ -75,6 +82,40 @@ pub struct TextInput {
     /// How far the text is scrolled left so the cursor stays in view.
     scroll_x: Pixels,
     is_selecting: bool,
+    /// Earlier texts and selections, newest last, for undo.
+    history: Vec<(SharedString, Range<usize>)>,
+}
+
+/// How many changes undo can take back.
+const HISTORY: usize = 100;
+
+/// Where a jump one word to the left lands: the start of the word the
+/// cursor is in or after, skipping spaces and punctuation first.
+pub(crate) fn word_left(text: &str, offset: usize) -> usize {
+    let mut at = offset;
+    let mut seen_word = false;
+    for (i, c) in text[..offset].char_indices().rev() {
+        if c.is_alphanumeric() {
+            seen_word = true;
+        } else if seen_word {
+            break;
+        }
+        at = i;
+    }
+    at
+}
+
+/// Where a jump one word to the right lands: the end of the next word.
+pub(crate) fn word_right(text: &str, offset: usize) -> usize {
+    let mut seen_word = false;
+    for (i, c) in text[offset..].char_indices() {
+        if c.is_alphanumeric() {
+            seen_word = true;
+        } else if seen_word {
+            return offset + i;
+        }
+    }
+    text.len()
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -98,6 +139,7 @@ impl TextInput {
             last_bounds: None,
             scroll_x: px(0.),
             is_selecting: false,
+            history: Vec::new(),
         }
     }
 
@@ -114,6 +156,7 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.is_selecting = false;
+        self.history.clear();
         cx.notify();
     }
 
@@ -162,6 +205,55 @@ impl TextInput {
 
     fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(self.content.len(), window, cx);
+    }
+
+    fn word_left(&mut self, _: &WordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(word_left(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(word_right(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    fn select_word_left(
+        &mut self,
+        _: &SelectWordLeft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_to(word_left(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    fn select_word_right(
+        &mut self,
+        _: &SelectWordRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_to(word_right(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    fn select_home(&mut self, _: &SelectHome, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, window, cx);
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.content.len(), window, cx);
+    }
+
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((text, range)) = self.history.pop() else {
+            window.play_system_bell();
+            return;
+        };
+        let old = self.content.clone();
+        self.content = text;
+        self.selected_range = range;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        self.emit_changed_if(&old, cx);
+        cx.notify();
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -444,6 +536,15 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(self.selected_range.clone());
 
         let old = self.content.clone();
+        // Typing while composing (IME) replaces the marked text over and
+        // over; only a finished change is worth an undo step.
+        if self.marked_range.is_none() && (!range.is_empty() || !new_text.is_empty()) {
+            if self.history.len() == HISTORY {
+                self.history.remove(0);
+            }
+            self.history
+                .push((old.clone(), self.selected_range.clone()));
+        }
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
@@ -770,6 +871,13 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::show_character_palette))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
@@ -807,11 +915,25 @@ pub fn bind_keys(cx: &mut App) {
         ("secondary-v", Box::new(Paste)),
         ("enter", Box::new(Submit)),
         ("escape", Box::new(Cancel)),
+        ("shift-home", Box::new(SelectHome)),
+        ("shift-end", Box::new(SelectEnd)),
+        ("secondary-z", Box::new(Undo)),
     ];
     if cfg!(target_os = "macos") {
         bindings.push(("cmd-left", Box::new(Home)));
         bindings.push(("cmd-right", Box::new(End)));
+        bindings.push(("cmd-shift-left", Box::new(SelectHome)));
+        bindings.push(("cmd-shift-right", Box::new(SelectEnd)));
+        bindings.push(("alt-left", Box::new(WordLeft)));
+        bindings.push(("alt-right", Box::new(WordRight)));
+        bindings.push(("alt-shift-left", Box::new(SelectWordLeft)));
+        bindings.push(("alt-shift-right", Box::new(SelectWordRight)));
         bindings.push(("ctrl-cmd-space", Box::new(ShowCharacterPalette)));
+    } else {
+        bindings.push(("ctrl-left", Box::new(WordLeft)));
+        bindings.push(("ctrl-right", Box::new(WordRight)));
+        bindings.push(("ctrl-shift-left", Box::new(SelectWordLeft)));
+        bindings.push(("ctrl-shift-right", Box::new(SelectWordRight)));
     }
     let bindings: Vec<KeyBinding> = bindings
         .into_iter()
@@ -821,4 +943,25 @@ pub fn bind_keys(cx: &mut App) {
         })
         .collect();
     cx.bind_keys(bindings);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_jumps_skip_spaces_and_stop_at_words() {
+        let t = "dark kick  808";
+        assert_eq!(word_left(t, t.len()), 11);
+        assert_eq!(word_left(t, 11), 5);
+        assert_eq!(word_left(t, 7), 5);
+        assert_eq!(word_left(t, 0), 0);
+        assert_eq!(word_right(t, 0), 4);
+        assert_eq!(word_right(t, 4), 9);
+        assert_eq!(word_right(t, 9), t.len());
+        // Accented letters are part of a word, and offsets stay on characters.
+        let pt = "órgão pad";
+        assert_eq!(word_right(pt, 0), "órgão".len());
+        assert_eq!(word_left(pt, pt.len()), "órgão ".len());
+    }
 }

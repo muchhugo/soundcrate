@@ -60,10 +60,23 @@ pub enum ModelState {
     Missing,
     /// Bytes done and bytes in total.
     Downloading(u64, u64),
+    /// Stopped by the person at bytes done of the total. What arrived
+    /// stays, and Continue goes on from there.
+    DownloadStopped(u64, u64),
     DownloadFailed(String),
     Loading,
     Ready,
     Failed(String),
+}
+
+/// The text model (phrase search and labels) comes after the sound model,
+/// so finding similar sounds works while it downloads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TextModel {
+    Downloading(u64, u64),
+    Stopped(u64, u64),
+    Failed(String),
+    Ready,
 }
 
 #[derive(Debug)]
@@ -81,6 +94,7 @@ pub enum Event {
     /// New vectors for the similarity index.
     Embedded(Vec<(i64, Vec<f32>)>),
     Model(ModelState),
+    TextModel(TextModel),
     /// The vector of a phrase typed in "search by sound".
     TextVector {
         query: String,
@@ -126,6 +140,10 @@ pub struct Pace {
     /// Wait while the computer runs on its battery.
     battery_pause: AtomicBool,
     on_battery: AtomicBool,
+    /// The person stopped the model download.
+    download_stop: AtomicBool,
+    /// The text model is downloading in its own thread.
+    text_downloading: AtomicBool,
 }
 
 impl Pace {
@@ -244,7 +262,13 @@ impl Engine {
         let _ = self.wake_ai.send(());
     }
 
+    /// Stops the model download. What arrived is kept for later.
+    pub fn stop_download(&self) {
+        self.pace.download_stop.store(true, Ordering::Relaxed);
+    }
+
     pub fn reload_model(&self) {
+        self.pace.download_stop.store(false, Ordering::Relaxed);
         let _ = self.ai_tx.send(AiCmd::ReloadModel);
         let _ = self.wake_ai.send(());
     }
@@ -571,7 +595,7 @@ fn ai_thread(
         text_used: Instant::now(),
         text_failed: false,
     };
-    load_audio_model(&mut models, &ev);
+    load_audio_model(&mut models, &ev, &paused);
     let mut embedded_since_classify = 0usize;
     let mut classify_requested = false;
     let mut last_classify = Instant::now() - Duration::from_secs(3600);
@@ -589,7 +613,7 @@ fn ai_thread(
                         text_used: Instant::now(),
                         text_failed: false,
                     };
-                    load_audio_model(&mut models, &ev);
+                    load_audio_model(&mut models, &ev, &paused);
                 }
                 AiCmd::Text(q) => {
                     let result = embed_text(&mut models, &q);
@@ -719,22 +743,73 @@ fn ai_thread(
     }
 }
 
-fn load_audio_model(models: &mut Models, ev: &Sender<Event>) {
+fn load_audio_model(models: &mut Models, ev: &Sender<Event>, pace: &Arc<Pace>) {
     let path = models.audio_path();
     // Release builds verify cached files and replace missing or mismatched
     // files. A folder explicitly selected in Settings remains user-managed.
-    if let Some((url, files)) = crate::download::source().filter(|_| models.may_download)
-        && files
-            .iter()
-            .any(|f| !crate::download::matches_file(&models.dir.join(&f.name), f))
-    {
-        let _ = ev.send(Event::Model(ModelState::Downloading(0, 0)));
-        let result = crate::download::download(&url, &files, &models.dir, |done, total| {
-            let _ = ev.send(Event::Model(ModelState::Downloading(done, total)));
-        });
-        if let Err(e) = result {
-            let _ = ev.send(Event::Model(ModelState::DownloadFailed(format!("{e:#}"))));
-            return;
+    if let Some((url, files)) = crate::download::source().filter(|_| models.may_download) {
+        // The sound model first: similar sounds work as soon as it's in.
+        let (sound, text): (Vec<_>, Vec<_>) =
+            files.into_iter().partition(|f| f.name == "clap_audio.onnx");
+        let missing = |files: &[crate::download::ModelFile]| {
+            files
+                .iter()
+                .any(|f| !crate::download::matches_file(&models.dir.join(&f.name), f))
+        };
+        if missing(&sound) {
+            let _ = ev.send(Event::Model(ModelState::Downloading(0, 0)));
+            let mut at = (0, 0);
+            let result = crate::download::download(
+                &url,
+                &sound,
+                &models.dir,
+                &pace.download_stop,
+                |done, total| {
+                    at = (done, total);
+                    let _ = ev.send(Event::Model(ModelState::Downloading(done, total)));
+                },
+            );
+            match result {
+                Ok(()) => {}
+                Err(e) if e.downcast_ref::<crate::download::Stopped>().is_some() => {
+                    let _ = ev.send(Event::Model(ModelState::DownloadStopped(at.0, at.1)));
+                    return;
+                }
+                Err(e) => {
+                    let _ = ev.send(Event::Model(ModelState::DownloadFailed(format!("{e:#}"))));
+                    return;
+                }
+            }
+        }
+        if missing(&text) && !pace.text_downloading.swap(true, Ordering::Relaxed) {
+            let (dir, ev, thread_pace) = (models.dir.clone(), ev.clone(), pace.clone());
+            let spawned = std::thread::Builder::new()
+                .name("text-model".into())
+                .spawn(move || {
+                    let mut at = (0, 0);
+                    let result = crate::download::download(
+                        &url,
+                        &text,
+                        &dir,
+                        &thread_pace.download_stop,
+                        |d, t| {
+                            at = (d, t);
+                            let _ = ev.send(Event::TextModel(TextModel::Downloading(d, t)));
+                        },
+                    );
+                    let state = match result {
+                        Ok(()) => TextModel::Ready,
+                        Err(e) if e.downcast_ref::<crate::download::Stopped>().is_some() => {
+                            TextModel::Stopped(at.0, at.1)
+                        }
+                        Err(e) => TextModel::Failed(format!("{e:#}")),
+                    };
+                    thread_pace.text_downloading.store(false, Ordering::Relaxed);
+                    let _ = ev.send(Event::TextModel(state));
+                });
+            if spawned.is_err() {
+                pace.text_downloading.store(false, Ordering::Relaxed);
+            }
         }
     }
     if !path.is_file() {

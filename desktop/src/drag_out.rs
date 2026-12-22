@@ -38,14 +38,14 @@ fn describe(result: Option<drag::DragResult>) -> Outcome {
 }
 
 #[cfg(target_os = "macos")]
-pub fn start(path: PathBuf, name: String, window: &mut Window, cx: &mut Context<Browser>) {
+pub fn start(paths: Vec<PathBuf>, name: String, window: &mut Window, cx: &mut Context<Browser>) {
     use std::sync::Mutex;
 
     let (tx, rx) = futures::channel::oneshot::channel();
     let tx = Mutex::new(Some(tx));
     let started = drag::start_drag(
         &*window,
-        drag::DragItem::Files(vec![path.clone()]),
+        drag::DragItem::Files(paths.clone()),
         drag::Image::Raw(ICON.to_vec()),
         move |result, _| {
             if let Some(tx) = tx.lock().ok().and_then(|mut tx| tx.take()) {
@@ -76,7 +76,7 @@ pub fn start(path: PathBuf, name: String, window: &mut Window, cx: &mut Context<
 }
 
 #[cfg(target_os = "windows")]
-pub fn start(path: PathBuf, name: String, window: &mut Window, cx: &mut Context<Browser>) {
+pub fn start(paths: Vec<PathBuf>, name: String, window: &mut Window, cx: &mut Context<Browser>) {
     use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
     use std::sync::{Arc, Mutex};
 
@@ -104,7 +104,7 @@ pub fn start(path: PathBuf, name: String, window: &mut Window, cx: &mut Context<
         let seen = result.clone();
         let started = drag::start_drag(
             &Handle(raw),
-            drag::DragItem::Files(vec![path.clone()]),
+            drag::DragItem::Files(paths.clone()),
             drag::Image::Raw(ICON.to_vec()),
             move |dropped, _| {
                 if let Ok(mut seen) = seen.lock() {
@@ -124,8 +124,13 @@ pub fn start(path: PathBuf, name: String, window: &mut Window, cx: &mut Context<
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub fn start(path: PathBuf, name: String, window: &mut Window, cx: &mut Context<Browser>) {
-    cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.display().to_string()));
+pub fn start(paths: Vec<PathBuf>, name: String, window: &mut Window, cx: &mut Context<Browser>) {
+    let text = paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
     cx.defer_in(window, move |this, _, cx| {
         this.drag_finished(&name, Outcome::Copied, cx)
     });

@@ -9,6 +9,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -74,6 +75,7 @@ pub fn download(
     url: &str,
     files: &[ModelFile],
     dir: &Path,
+    stop: &AtomicBool,
     mut progress: impl FnMut(u64, u64),
 ) -> anyhow::Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("can't create {}", dir.display()))?;
@@ -93,10 +95,11 @@ pub fn download(
         let mut tries = 0;
         loop {
             tries += 1;
-            match fetch(&format!("{url}/{}", f.name), f, &part, &mut |got| {
+            match fetch(&format!("{url}/{}", f.name), f, &part, stop, &mut |got| {
                 progress(done + got, total)
             }) {
                 Ok(()) => break,
+                Err(Fetch::Stopped) => return Err(Stopped.into()),
                 Err(e) if tries < TRIES && !matches!(e, Fetch::Wrong) => {
                     std::thread::sleep(Duration::from_secs(u64::from(tries)));
                 }
@@ -121,7 +124,21 @@ enum Fetch {
     Failed(anyhow::Error),
     /// The whole file arrived and it isn't the one expected.
     Wrong,
+    /// The person stopped the download. What arrived stays for later.
+    Stopped,
 }
+
+/// The download was stopped on request; the next one goes on from there.
+#[derive(Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("download stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
 
 impl<E: Into<anyhow::Error>> From<E> for Fetch {
     fn from(e: E) -> Self {
@@ -134,8 +151,12 @@ fn fetch(
     url: &str,
     f: &ModelFile,
     part: &Path,
+    stop: &AtomicBool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<(), Fetch> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(Fetch::Stopped);
+    }
     let mut have = fs::symlink_metadata(part)
         .ok()
         .filter(|m| m.is_file())
@@ -174,6 +195,10 @@ fn fetch(
         let mut buf = vec![0u8; 1 << 20];
         let mut last = Instant::now();
         loop {
+            if stop.load(Ordering::Relaxed) {
+                out.sync_all()?;
+                return Err(Fetch::Stopped);
+            }
             let n = body.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -296,7 +321,14 @@ mod tests {
             size: 0,
         }];
         // No network needed: the file is already there and right.
-        download("http://127.0.0.1:9", &files, &dir, |_, _| {}).unwrap();
+        download(
+            "http://127.0.0.1:9",
+            &files,
+            &dir,
+            &AtomicBool::new(false),
+            |_, _| {},
+        )
+        .unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -363,7 +395,7 @@ mod tests {
         }];
         let (url, seen) = flaky_server(body.clone());
         let dir = tempfile::tempdir().unwrap();
-        download(&url, &files, dir.path(), |_, _| {}).unwrap();
+        download(&url, &files, dir.path(), &AtomicBool::new(false), |_, _| {}).unwrap();
         assert_eq!(fs::read(dir.path().join("clap_audio.onnx")).unwrap(), body);
         assert!(!dir.path().join("clap_audio.onnx.part").exists());
         // The second request asked only for the half that was missing.
@@ -380,8 +412,35 @@ mod tests {
         }];
         let (url, _) = flaky_server(body);
         let dir = tempfile::tempdir().unwrap();
-        assert!(download(&url, &files, dir.path(), |_, _| {}).is_err());
+        assert!(download(&url, &files, dir.path(), &AtomicBool::new(false), |_, _| {}).is_err());
         assert!(!dir.path().join("tokenizer.json").exists());
         assert!(!dir.path().join("tokenizer.json.part").exists());
+    }
+
+    #[test]
+    fn a_stopped_download_keeps_what_arrived() {
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i % 249) as u8).collect();
+        let mut hasher = Sha256::new();
+        hasher.update(&body);
+        let files = vec![ModelFile {
+            name: "clap_text.onnx".into(),
+            sha256: hex(&hasher.finalize()),
+            size: body.len() as u64,
+        }];
+        let (url, seen) = flaky_server(body.clone());
+        let dir = tempfile::tempdir().unwrap();
+        // What arrived before the person pressed Stop.
+        let part = dir.path().join("clap_text.onnx.part");
+        fs::write(&part, &body[..100_000]).unwrap();
+        let stop = AtomicBool::new(true);
+        let err = download(&url, &files, dir.path(), &stop, |_, _| {}).unwrap_err();
+        assert!(err.downcast_ref::<Stopped>().is_some(), "{err:#}");
+        assert_eq!(fs::read(&part).unwrap().len(), 100_000);
+        assert!(seen.lock().unwrap().is_empty());
+        // Going on later asks only for the rest.
+        stop.store(false, Ordering::Relaxed);
+        download(&url, &files, dir.path(), &stop, |_, _| {}).unwrap();
+        assert_eq!(fs::read(dir.path().join("clap_text.onnx")).unwrap(), body);
+        assert_eq!(seen.lock().unwrap()[0], "from 100000");
     }
 }
